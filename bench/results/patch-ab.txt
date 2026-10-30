@@ -1,0 +1,24 @@
+## stock r1
+load qwen3:8b                median   1.74 s   min   1.67   max   1.75
+load gpt-oss:20b             median   3.33 s   min   3.31   max   3.39
+switch ->gpt-oss:20b         median   4.29 s   min   4.28   max   4.30
+switch ->qwen3:8b            median   2.70 s   min   2.69   max   2.71
+stock-r1       qwen3:8b                         6433   140.3   0.149    0.028     35    1.75    5.59    0.00   4096
+## patched r1
+load qwen3:8b                median   1.04 s   min   1.03   max   1.06
+load gpt-oss:20b             median   2.47 s   min   2.46   max   2.48
+switch ->gpt-oss:20b         median   2.60 s   min   2.59   max   2.63
+switch ->qwen3:8b            median   1.20 s   min   1.20   max   1.20
+patched-r1     qwen3:8b                         6473   140.1   0.142    0.029     35    1.04    5.59    0.00   4096
+## stock r2
+load qwen3:8b                median   1.75 s   min   1.73   max   1.79
+load gpt-oss:20b             median   3.31 s   min   3.30   max   3.34
+switch ->gpt-oss:20b         median   4.26 s   min   4.24   max   4.32
+switch ->qwen3:8b            median   2.67 s   min   2.67   max   2.68
+stock-r2       qwen3:8b                         6422   140.5   0.142    0.028     35    1.74    5.59    0.00   4096
+## patched r2
+load qwen3:8b                median   1.04 s   min   1.04   max   1.05
+load gpt-oss:20b             median   2.46 s   min   2.44   max   2.47
+switch ->gpt-oss:20b         median   2.62 s   min   2.61   max   2.62
+switch ->qwen3:8b            median   1.20 s   min   1.19   max   1.22
+patched-r2     qwen3:8b                         6462   140.3   0.142    0.028     35    1.04    5.59    0.00   4096

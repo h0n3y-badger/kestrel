@@ -7,4 +7,6 @@ pub mod ollama;
 pub mod sandbox;
 pub mod settings;
 pub mod store;
+pub mod sysmon;
 pub mod tools;
+pub mod vram;

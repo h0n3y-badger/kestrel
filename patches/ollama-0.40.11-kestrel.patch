@@ -1,0 +1,1172 @@
+diff --git a/api/types.go b/api/types.go
+index 1aa7134..7d2ca30 100644
+--- a/api/types.go
++++ b/api/types.go
+@@ -567,6 +567,10 @@ type Metrics struct {
+ 	PromptEvalDuration    time.Duration `json:"prompt_eval_duration,omitempty"`
+ 	EvalCount             int           `json:"eval_count,omitempty"`
+ 	EvalDuration          time.Duration `json:"eval_duration,omitempty"`
++	// KESTREL: speculative decoding stats from llama-server timings
++	// (draft_n / draft_n_accepted); only set when drafting ran.
++	DraftCount         int `json:"draft_count,omitempty"`
++	DraftAcceptedCount int `json:"draft_accepted_count,omitempty"`
+ }
+ 
+ // Options specified in [GenerateRequest].  If you add a new option here, also
+@@ -599,6 +603,9 @@ type Runner struct {
+ 	UseMMap         *bool `json:"use_mmap,omitempty"`
+ 	NumThread       int   `json:"num_thread,omitempty"`
+ 	DraftNumPredict int   `json:"draft_num_predict,omitempty"`
++	// KESTREL: NumCPUMoE keeps the MoE expert weights of the first N layers
++	// in system RAM (llama-server --n-cpu-moe N). 0 = off.
++	NumCPUMoE int `json:"num_cpu_moe,omitempty"`
+ }
+ 
+ // SystemOneRequest is the request passed to [Client.SystemOne]. It asks a
+diff --git a/discover/fastvram.go b/discover/fastvram.go
+new file mode 100644
+index 0000000..278517b
+--- /dev/null
++++ b/discover/fastvram.go
+@@ -0,0 +1,118 @@
++package discover
++
++// KESTREL LOCAL PATCH: fast in-process free-VRAM refresh.
++//
++// Stock Ollama refreshes free VRAM, whenever no loaded runner can report it,
++// by spawning llama-server twice plus the native probe (three CUDA/ROCm
++// initialisations, ~0.65 s). For discrete GPUs whose free memory the kernel
++// driver already exposes cheaply, read it in-process instead:
++//   - NVIDIA (PCI vendor 0x10de): NVML nvmlDeviceGetMemoryInfo, by PCI bus id
++//   - AMD    (PCI vendor 0x1002): amdgpu sysfs mem_info_vram_{total,used}
++// The match is by PCI address and vendor, so it is independent of the
++// backend library (CUDA, ROCm or Vulkan). Anything not covered (integrated
++// GPUs, devices without a PCI id, other vendors, missing NVML) is left
++// un-updated and falls through to the stock bootstrap discovery.
++// Disable with OLLAMA_FAST_VRAM_REFRESH=0.
++
++import (
++	"fmt"
++	"log/slog"
++	"strconv"
++	"strings"
++
++	"github.com/ollama/ollama/envconfig"
++	"github.com/ollama/ollama/ml"
++)
++
++const (
++	pciVendorNVIDIA = 0x10de
++	pciVendorAMD    = 0x1002
++)
++
++// fastRefreshFreeMemory fills FreeMemory for every not-yet-updated discrete
++// device it can measure in-process and marks it updated.
++func fastRefreshFreeMemory(devs []ml.DeviceInfo, updated []bool) {
++	if !envconfig.FastVRAMRefresh(true) {
++		return
++	}
++	for i := range devs {
++		if updated[i] {
++			continue
++		}
++		if free, ok := fastDeviceFreeMemory(devs[i]); ok {
++			slog.Debug("fast free VRAM refresh", "id", devs[i].ID, "library", devs[i].Library, "pci_id", devs[i].PCIID, "free", free)
++			devs[i].FreeMemory = free
++			updated[i] = true
++		}
++	}
++}
++
++// FastFreeMemory returns a copy of devs with FreeMemory re-read in-process.
++// ok is false unless every device could be measured that way, in which case
++// callers must not rely on the result.
++func FastFreeMemory(devs []ml.DeviceInfo) ([]ml.DeviceInfo, bool) {
++	if len(devs) == 0 || !envconfig.FastVRAMRefresh(true) {
++		return nil, false
++	}
++	out := append([]ml.DeviceInfo(nil), devs...)
++	for i := range out {
++		free, ok := fastDeviceFreeMemory(out[i])
++		if !ok {
++			return nil, false
++		}
++		out[i].FreeMemory = free
++	}
++	return out, true
++}
++
++func fastDeviceFreeMemory(d ml.DeviceInfo) (uint64, bool) {
++	if d.Integrated {
++		// iGPU "free" memory semantics (carve-out vs. GTT/shared) differ per
++		// backend; leave those to the stock discovery path.
++		return 0, false
++	}
++	pci, ok := normalizePCIID(d.PCIID)
++	if !ok {
++		return 0, false
++	}
++	return platformFreeMemory(pci)
++}
++
++// normalizePCIID converts "0000:01:00.0", "00000000:01:00.0" or "01:00.0"
++// into the sysfs form "dddd:bb:dd.f".
++func normalizePCIID(id string) (string, bool) {
++	id = strings.TrimSpace(strings.ToLower(id))
++	if id == "" {
++		return "", false
++	}
++	parts := strings.Split(id, ":")
++	var domain uint64
++	switch len(parts) {
++	case 2:
++	case 3:
++		var err error
++		if domain, err = strconv.ParseUint(parts[0], 16, 32); err != nil {
++			return "", false
++		}
++		parts = parts[1:]
++	default:
++		return "", false
++	}
++	bus, err := strconv.ParseUint(parts[0], 16, 8)
++	if err != nil {
++		return "", false
++	}
++	devFn := strings.Split(parts[1], ".")
++	if len(devFn) != 2 {
++		return "", false
++	}
++	dev, err := strconv.ParseUint(devFn[0], 16, 8)
++	if err != nil || dev > 0x1f {
++		return "", false
++	}
++	fn, err := strconv.ParseUint(devFn[1], 16, 8)
++	if err != nil || fn > 7 {
++		return "", false
++	}
++	return fmt.Sprintf("%04x:%02x:%02x.%x", domain, bus, dev, fn), true
++}
+diff --git a/discover/fastvram_linux.go b/discover/fastvram_linux.go
+new file mode 100644
+index 0000000..9ae88bd
+--- /dev/null
++++ b/discover/fastvram_linux.go
+@@ -0,0 +1,59 @@
++//go:build linux
++
++package discover
++
++import (
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++)
++
++// sysfsPCIRoot is a variable so tests can point it at a fake tree.
++var sysfsPCIRoot = "/sys/bus/pci/devices"
++
++func platformFreeMemory(pci string) (uint64, bool) {
++	vendor, ok := kestrelReadSysfsUint(filepath.Join(sysfsPCIRoot, pci, "vendor"), 0)
++	if !ok {
++		return 0, false
++	}
++	switch vendor {
++	case pciVendorNVIDIA:
++		return nvmlFreeMemory(pci)
++	case pciVendorAMD:
++		return amdgpuSysfsFreeMemory(pci)
++	}
++	return 0, false
++}
++
++// amdgpuSysfsFreeMemory reads the amdgpu driver's VRAM counters. They exist
++// only when the device is bound to amdgpu and count every user of the VRAM
++// (display, other processes), which is what "free" should reflect.
++func amdgpuSysfsFreeMemory(pci string) (uint64, bool) {
++	dir := filepath.Join(sysfsPCIRoot, pci)
++	total, ok := kestrelReadSysfsUint(filepath.Join(dir, "mem_info_vram_total"), 10)
++	if !ok || total == 0 {
++		return 0, false
++	}
++	used, ok := kestrelReadSysfsUint(filepath.Join(dir, "mem_info_vram_used"), 10)
++	if !ok {
++		return 0, false
++	}
++	if used >= total {
++		return 0, true
++	}
++	return total - used, true
++}
++
++// readSysfsUint parses a single-value sysfs file. base 0 accepts "0x10de".
++func kestrelReadSysfsUint(path string, base int) (uint64, bool) {
++	b, err := os.ReadFile(path)
++	if err != nil {
++		return 0, false
++	}
++	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), base, 64)
++	if err != nil {
++		return 0, false
++	}
++	return v, true
++}
+diff --git a/discover/fastvram_other.go b/discover/fastvram_other.go
+new file mode 100644
+index 0000000..fa9dc7f
+--- /dev/null
++++ b/discover/fastvram_other.go
+@@ -0,0 +1,5 @@
++//go:build !linux
++
++package discover
++
++func platformFreeMemory(string) (uint64, bool) { return 0, false }
+diff --git a/discover/fastvram_test.go b/discover/fastvram_test.go
+new file mode 100644
+index 0000000..a5916a9
+--- /dev/null
++++ b/discover/fastvram_test.go
+@@ -0,0 +1,96 @@
++package discover
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"testing"
++
++	"github.com/ollama/ollama/ml"
++)
++
++func TestNormalizePCIID(t *testing.T) {
++	for in, want := range map[string]string{
++		"0000:01:00.0":     "0000:01:00.0",
++		"00000000:01:00.0": "0000:01:00.0",
++		"03:00.1":          "0000:03:00.1",
++		"0000:C1:00.0":     "0000:c1:00.0",
++	} {
++		got, ok := normalizePCIID(in)
++		if !ok || got != want {
++			t.Errorf("normalizePCIID(%q) = %q,%v want %q", in, got, ok, want)
++		}
++	}
++	for _, bad := range []string{"", "unknown id", "0000:01:00", "0000:01:20.0", "0000:01:00.8", "GPU-1234"} {
++		if got, ok := normalizePCIID(bad); ok {
++			t.Errorf("normalizePCIID(%q) = %q, want failure", bad, got)
++		}
++	}
++}
++
++func writeFakePCI(t *testing.T, root, pci string, files map[string]string) {
++	t.Helper()
++	dir := filepath.Join(root, pci)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	for name, content := range files {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestFastFreeMemoryAMDSysfs(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("sysfs only")
++	}
++	root := t.TempDir()
++	old := sysfsPCIRoot
++	sysfsPCIRoot = root
++	t.Cleanup(func() { sysfsPCIRoot = old })
++	t.Setenv("OLLAMA_FAST_VRAM_REFRESH", "")
++
++	writeFakePCI(t, root, "0000:03:00.0", map[string]string{
++		"vendor":              "0x1002\n",
++		"mem_info_vram_total": "17163091968\n",
++		"mem_info_vram_used":  "1073741824\n",
++	})
++	// AMD device not bound to amdgpu: no counters.
++	writeFakePCI(t, root, "0000:04:00.0", map[string]string{"vendor": "0x1002\n"})
++	// Unknown vendor.
++	writeFakePCI(t, root, "0000:05:00.0", map[string]string{"vendor": "0x8086\n"})
++
++	devs := []ml.DeviceInfo{
++		{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, PCIID: "0000:03:00.0", FreeMemory: 1},
++		{DeviceID: ml.DeviceID{ID: "1", Library: "Vulkan"}, PCIID: "0000:04:00.0", FreeMemory: 2},
++		{DeviceID: ml.DeviceID{ID: "2", Library: "Vulkan"}, PCIID: "0000:05:00.0", FreeMemory: 3},
++		{DeviceID: ml.DeviceID{ID: "3", Library: "ROCm"}, PCIID: "0000:03:00.0", Integrated: true, FreeMemory: 4},
++		{DeviceID: ml.DeviceID{ID: "4", Library: "Vulkan"}, FreeMemory: 5},
++	}
++	updated := make([]bool, len(devs))
++	fastRefreshFreeMemory(devs, updated)
++
++	if !updated[0] || devs[0].FreeMemory != 17163091968-1073741824 {
++		t.Fatalf("amdgpu device: updated=%v free=%d", updated[0], devs[0].FreeMemory)
++	}
++	for i := 1; i < len(devs); i++ {
++		if updated[i] || devs[i].FreeMemory != uint64(i+1) {
++			t.Fatalf("device %d must fall back to bootstrap discovery: updated=%v free=%d", i, updated[i], devs[i].FreeMemory)
++		}
++	}
++
++	if out, ok := FastFreeMemory(devs[:1]); !ok || out[0].FreeMemory != 17163091968-1073741824 {
++		t.Fatalf("FastFreeMemory = %v, %v", out, ok)
++	}
++	if _, ok := FastFreeMemory(devs[:2]); ok {
++		t.Fatal("FastFreeMemory must fail when any device lacks a fast reading")
++	}
++
++	t.Setenv("OLLAMA_FAST_VRAM_REFRESH", "0")
++	updated = make([]bool, len(devs))
++	fastRefreshFreeMemory(devs, updated)
++	if updated[0] {
++		t.Fatal("OLLAMA_FAST_VRAM_REFRESH=0 must disable the fast path")
++	}
++}
+diff --git a/discover/nvml_linux.go b/discover/nvml_linux.go
+new file mode 100644
+index 0000000..27d1f3f
+--- /dev/null
++++ b/discover/nvml_linux.go
+@@ -0,0 +1,106 @@
++//go:build linux && cgo
++
++package discover
++
++// KESTREL LOCAL PATCH: in-process NVML free-memory query for the fast
++// free-VRAM refresh (see fastvram.go). NVML is dlopen'ed, initialised once
++// and kept for the life of the server.
++
++/*
++#cgo linux LDFLAGS: -ldl
++#include <stdlib.h>
++
++typedef struct { unsigned long long total, free, used; } kestrel_nvml_memory_t;
++typedef int (*kestrel_nvml_init2_fn)(void);
++typedef int (*kestrel_nvml_by_pci_fn)(const char *, void **);
++typedef int (*kestrel_nvml_meminfo_fn)(void *, kestrel_nvml_memory_t *);
++
++static int kestrel_nvml_call_init(void * fn) {
++	return ((kestrel_nvml_init2_fn) fn)();
++}
++
++static int kestrel_nvml_call_by_pci(void * fn, const char * pci, void ** dev) {
++	return ((kestrel_nvml_by_pci_fn) fn)(pci, dev);
++}
++
++static int kestrel_nvml_call_meminfo(void * fn, void * dev, unsigned long long * free_out) {
++	kestrel_nvml_memory_t m;
++	int ret = ((kestrel_nvml_meminfo_fn) fn)(dev, &m);
++	if (ret == 0) *free_out = m.free;
++	return ret;
++}
++*/
++import "C"
++
++import (
++	"fmt"
++	"log/slog"
++	"sync"
++	"unsafe"
++)
++
++var nvml struct {
++	once    sync.Once
++	err     error
++	byPCI   unsafe.Pointer
++	memInfo unsafe.Pointer
++
++	mu      sync.Mutex
++	handles map[string]unsafe.Pointer
++}
++
++func nvmlInitOnce() error {
++	nvml.once.Do(func() {
++		lib, err := dlopenFirst([]string{"libnvidia-ml.so.1", "libnvidia-ml.so"}, false)
++		if err != nil {
++			nvml.err = err
++			return
++		}
++		initFn, err := dlsym(lib, "nvmlInit_v2")
++		if err != nil {
++			nvml.err = err
++			return
++		}
++		if nvml.byPCI, err = dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2"); err != nil {
++			nvml.err = err
++			return
++		}
++		if nvml.memInfo, err = dlsym(lib, "nvmlDeviceGetMemoryInfo"); err != nil {
++			nvml.err = err
++			return
++		}
++		if ret := C.kestrel_nvml_call_init(initFn); ret != 0 {
++			nvml.err = fmt.Errorf("nvmlInit_v2 failed: %d", int(ret))
++			return
++		}
++		nvml.handles = make(map[string]unsafe.Pointer)
++	})
++	return nvml.err
++}
++
++func nvmlFreeMemory(pci string) (uint64, bool) {
++	if err := nvmlInitOnce(); err != nil {
++		slog.Debug("NVML unavailable for fast VRAM refresh", "error", err)
++		return 0, false
++	}
++	nvml.mu.Lock()
++	defer nvml.mu.Unlock()
++
++	h, ok := nvml.handles[pci]
++	if !ok {
++		cpci := C.CString(pci)
++		ret := C.kestrel_nvml_call_by_pci(nvml.byPCI, cpci, &h)
++		C.free(unsafe.Pointer(cpci))
++		if ret != 0 {
++			slog.Debug("NVML handle lookup failed", "pci_id", pci, "ret", int(ret))
++			return 0, false
++		}
++		nvml.handles[pci] = h
++	}
++	var free C.ulonglong
++	if ret := C.kestrel_nvml_call_meminfo(nvml.memInfo, h, &free); ret != 0 {
++		slog.Debug("NVML memory query failed", "pci_id", pci, "ret", int(ret))
++		return 0, false
++	}
++	return uint64(free), true
++}
+diff --git a/discover/nvml_linux_nocgo.go b/discover/nvml_linux_nocgo.go
+new file mode 100644
+index 0000000..33f6cd1
+--- /dev/null
++++ b/discover/nvml_linux_nocgo.go
+@@ -0,0 +1,5 @@
++//go:build linux && !cgo
++
++package discover
++
++func nvmlFreeMemory(string) (uint64, bool) { return 0, false }
+diff --git a/discover/runner.go b/discover/runner.go
+index 2c533c3..ab8f0c0 100644
+--- a/discover/runner.go
++++ b/discover/runner.go
+@@ -332,6 +332,11 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
+ 				break
+ 			}
+ 		}
++		// KESTREL: read free VRAM in-process where the driver exposes it
++		// (NVML / amdgpu sysfs) before spawning discovery subprocesses.
++		if !allDone() {
++			fastRefreshFreeMemory(devices, updated)
++		}
+ 		if !allDone() {
+ 			slog.Debug("unable to refresh all GPUs with existing runners, performing bootstrap discovery")
+ 
+diff --git a/envconfig/config.go b/envconfig/config.go
+index 0379a2a..f9c8421 100644
+--- a/envconfig/config.go
++++ b/envconfig/config.go
+@@ -285,6 +285,12 @@ var (
+ 	// no effect on GGUF transfers, which use the legacy upload/download
+ 	// paths.
+ 	MaxTransferStreams = Uint("OLLAMA_MAX_TRANSFER_STREAMS", 4)
++	// KESTREL: FastVRAMRefresh reads free VRAM in-process (NVML for NVIDIA,
++	// amdgpu sysfs for AMD) before falling back to subprocess discovery.
++	FastVRAMRefresh = BoolWithDefault("OLLAMA_FAST_VRAM_REFRESH")
++	// KESTREL: VRAMRecoveryWait restores the stock post-unload VRAM recovery
++	// polling for llama-server runners.
++	VRAMRecoveryWait = Bool("OLLAMA_VRAM_RECOVERY_WAIT")
+ )
+ 
+ func Uint64(key string, defaultValue uint64) func() uint64 {
+@@ -328,6 +334,8 @@ func AsMap() map[string]EnvVar {
+ 		"OLLAMA_MAX_LOADED_MODELS":    {"OLLAMA_MAX_LOADED_MODELS", MaxRunners(), "Maximum number of loaded models per GPU"},
+ 		"OLLAMA_MAX_TRANSFER_STREAMS": {"OLLAMA_MAX_TRANSFER_STREAMS", MaxTransferStreams(), "Maximum parallel transfer streams for safetensors model pulls/pushes (default 4)"},
+ 		"OLLAMA_MAX_QUEUE":            {"OLLAMA_MAX_QUEUE", MaxQueue(), "Maximum number of queued requests"},
++		"OLLAMA_FAST_VRAM_REFRESH":    {"OLLAMA_FAST_VRAM_REFRESH", FastVRAMRefresh(true), "Read free VRAM via NVML / amdgpu sysfs instead of spawning discovery processes (kestrel, default true)"},
++		"OLLAMA_VRAM_RECOVERY_WAIT":   {"OLLAMA_VRAM_RECOVERY_WAIT", VRAMRecoveryWait(), "Use the stock 250 ms VRAM recovery polling after unloading a llama-server runner (kestrel, default false)"},
+ 		"OLLAMA_MODELS":               {"OLLAMA_MODELS", Models(), "The path to the models directory"},
+ 		"OLLAMA_NO_CLOUD":             {"OLLAMA_NO_CLOUD", NoCloud(), "Disable Ollama cloud features (remote inference and web search)"},
+ 		"OLLAMA_NOHISTORY":            {"OLLAMA_NOHISTORY", NoHistory(), "Do not preserve readline history"},
+diff --git a/llm/kestrel_test.go b/llm/kestrel_test.go
+new file mode 100644
+index 0000000..de69956
+--- /dev/null
++++ b/llm/kestrel_test.go
+@@ -0,0 +1,180 @@
++package llm
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"testing"
++
++	"golang.org/x/sync/semaphore"
++
++	"github.com/ollama/ollama/api"
++)
++
++func TestAppendCPUMoEArgs(t *testing.T) {
++	if got := appendCPUMoEArgs([]string{"-c", "8"}, api.Options{}); !slices.Equal(got, []string{"-c", "8"}) {
++		t.Fatalf("num_cpu_moe=0 added args: %v", got)
++	}
++	opts := api.Options{Runner: api.Runner{NumCPUMoE: 3}}
++	if got := appendCPUMoEArgs(nil, opts); !slices.Equal(got, []string{"--n-cpu-moe", "3"}) {
++		t.Fatalf("num_cpu_moe=3 args = %v", got)
++	}
++}
++
++func TestNumCPUMoEIsAModelfileParameter(t *testing.T) {
++	out, err := api.FormatParams(map[string][]string{"num_cpu_moe": {"3"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	opts := api.DefaultOptions()
++	if err := opts.FromMap(out); err != nil {
++		t.Fatal(err)
++	}
++	if opts.NumCPUMoE != 3 {
++		t.Fatalf("NumCPUMoE = %d, want 3", opts.NumCPUMoE)
++	}
++}
++
++func TestCPUWeightOverrideConfigured(t *testing.T) {
++	for _, k := range []string{"LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_N_CPU_FFN", "LLAMA_ARG_CPU_MOE", "LLAMA_ARG_OVERRIDE_TENSOR"} {
++		t.Setenv(k, "")
++	}
++	if cpuWeightOverrideConfigured(api.Options{}, nil) {
++		t.Fatal("no override configured")
++	}
++	if !cpuWeightOverrideConfigured(api.Options{Runner: api.Runner{NumCPUMoE: 1}}, nil) {
++		t.Fatal("num_cpu_moe should count")
++	}
++	if cpuWeightOverrideConfigured(api.Options{}, map[string]string{"LLAMA_ARG_N_CPU_MOE": "0"}) {
++		t.Fatal("LLAMA_ARG_N_CPU_MOE=0 is off")
++	}
++	t.Setenv("LLAMA_ARG_N_CPU_MOE", "4")
++	if !cpuWeightOverrideConfigured(api.Options{}, nil) {
++		t.Fatal("inherited LLAMA_ARG_N_CPU_MOE should count")
++	}
++	t.Setenv("LLAMA_ARG_N_CPU_MOE", "")
++	t.Setenv("LLAMA_ARG_CPU_MOE", "1")
++	if !cpuWeightOverrideConfigured(api.Options{}, nil) {
++		t.Fatal("LLAMA_ARG_CPU_MOE=1 should count")
++	}
++}
++
++func TestMemorySizeFullOffloadWithCPUExperts(t *testing.T) {
++	lines := []string{
++		"load_tensors: offloaded 25/25 layers to GPU\n",
++		"load_tensors:   CPU_Mapped model buffer size =  3000.00 MiB\n",
++		"load_tensors:        CUDA0 model buffer size =  9000.00 MiB\n",
++	}
++	for _, override := range []bool{false, true} {
++		runner := &llamaServerRunner{cpuWeightOverride: override}
++		w := &memoryParsingWriter{inner: io.Discard, runner: runner}
++		for _, l := range lines {
++			if _, err := w.Write([]byte(l)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		total, vram := runner.MemorySize()
++		if vram != 9000<<20 {
++			t.Fatalf("override=%v vram = %d", override, vram)
++		}
++		wantTotal := uint64(9000 << 20) // stock: full offload masks CPU buffers
++		if override {
++			wantTotal = 12000 << 20
++		}
++		if total != wantTotal {
++			t.Fatalf("override=%v total = %d, want %d", override, total, wantTotal)
++		}
++	}
++
++	// The loader's debug line also marks the override.
++	runner := &llamaServerRunner{}
++	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
++	for _, l := range append([]string{"tensor blk.0.ffn_up_exps.weight (100 MiB mxfp4) buffer type overridden to CPU\n"}, lines...) {
++		_, _ = w.Write([]byte(l))
++	}
++	if total, _ := runner.MemorySize(); total != 12000<<20 {
++		t.Fatalf("logged override total = %d", total)
++	}
++}
++
++func TestLlamaServerDraftStats(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/health":
++			fmt.Fprint(w, `{"status":"ok"}`)
++		case "/completion":
++			w.Header().Set("Content-Type", "text/event-stream")
++			fmt.Fprintln(w, `data: {"content":"hi","stop":true,"stop_type":"eos","timings":{"prompt_n":3,"prompt_ms":1,"predicted_n":9,"predicted_ms":2,"draft_n":12,"draft_n_accepted":7}}`)
++		case "/v1/chat/completions":
++			w.Header().Set("Content-Type", "text/event-stream")
++			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hi"}}]}`)
++			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":3,"prompt_ms":1,"predicted_n":9,"predicted_ms":2,"draft_n":12,"draft_n_accepted":7}}`)
++			fmt.Fprintln(w, `data: [DONE]`)
++		default:
++			t.Errorf("unexpected path: %s", r.URL.Path)
++		}
++	}))
++	defer srv.Close()
++
++	parts := strings.Split(srv.URL, ":")
++	var port int
++	fmt.Sscanf(parts[len(parts)-1], "%d", &port)
++	runner := &llamaServerRunner{
++		port:    port,
++		cmd:     fakeRunningCmd(),
++		sem:     semaphore.NewWeighted(1),
++		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
++	}
++	opts := api.DefaultOptions()
++
++	var last CompletionResponse
++	if err := runner.Completion(t.Context(), CompletionRequest{Prompt: "x", Options: &opts}, func(r CompletionResponse) { last = r }); err != nil {
++		t.Fatal(err)
++	}
++	if last.DraftCount != 12 || last.DraftAcceptedCount != 7 {
++		t.Fatalf("completion draft stats = %d/%d", last.DraftCount, last.DraftAcceptedCount)
++	}
++
++	var lastChat ChatResponse
++	if err := runner.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "x"}}, Options: &opts}, func(r ChatResponse) { lastChat = r }); err != nil {
++		t.Fatal(err)
++	}
++	if lastChat.DraftCount != 12 || lastChat.DraftAcceptedCount != 7 {
++		t.Fatalf("chat draft stats = %d/%d", lastChat.DraftCount, lastChat.DraftAcceptedCount)
++	}
++}
++
++func TestMemoryParsingSumsRepeatedBufferLines(t *testing.T) {
++	runner := &llamaServerRunner{cpuWeightOverride: true}
++	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
++	lines := []string{
++		// fit probe (replaced by the final load)
++		"load_tensors:        CUDA0 model buffer size =  9999.00 MiB\n",
++		"llama_kv_cache:      CUDA0 KV buffer size =  9999.00 MiB\n",
++		// final load: gpt-oss with --n-cpu-moe, one CPU_Mapped line per range
++		"load_tensors: offloaded 25/25 layers to GPU\n",
++		"load_tensors:   CPU_Mapped model buffer size =   269.65 MiB\n",
++		"load_tensors:   CPU_Mapped model buffer size =   134.82 MiB\n",
++		"load_tensors:   CPU_Mapped model buffer size =  1104.61 MiB\n",
++		"load_tensors:        CUDA0 model buffer size =  3947.22 MiB\n",
++		"llama_kv_cache:      CUDA0 KV buffer size =  3072.00 MiB\n",
++		"llama_kv_cache: size = 3072.00 MiB ( 131072 cells, 12 layers)\n",
++		"llama_kv_cache:      CUDA0 KV buffer size =    18.00 MiB\n",
++		"sched_reserve:      CUDA0 compute buffer size =   330.74 MiB\n",
++	}
++	for _, l := range lines {
++		_, _ = w.Write([]byte(l))
++	}
++	mib := func(f float64) uint64 { return uint64(f * 1024 * 1024) }
++	near := func(got, want uint64) bool { return got+4096 > want && got < want+4096 }
++	total, vram := runner.MemorySize()
++	if want := mib(3947.22) + mib(3072) + mib(18) + mib(330.74); !near(vram, want) {
++		t.Fatalf("vram = %d, want %d", vram, want)
++	}
++	if want := mib(269.65) + mib(134.82) + mib(1104.61) + mib(3947.22) + mib(3072) + mib(18) + mib(330.74); !near(total, want) {
++		t.Fatalf("total = %d, want %d", total, want)
++	}
++}
+diff --git a/llm/llama_server.go b/llm/llama_server.go
+index 5805edd..5b912df 100644
+--- a/llm/llama_server.go
++++ b/llm/llama_server.go
+@@ -150,9 +150,16 @@ type llamaServerRunner struct {
+ 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+ 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
+ 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
+-	status             *StatusWriter
+-	options            api.Options
+-	modelPath          string
++
++	// KESTREL: model weights were explicitly placed in system RAM (num_cpu_moe,
++	// LLAMA_ARG_N_CPU_MOE/CPU_MOE/N_CPU_FFN/OVERRIDE_TENSOR), so a full layer
++	// offload no longer means the whole model is in VRAM.
++	cpuWeightOverride       bool
++	cpuWeightOverrideLogged bool
++
++	status    *StatusWriter
++	options   api.Options
++	modelPath string
+ 	// mediaMarker must match the LLAMA_MEDIA_MARKER value passed to llama-server.
+ 	// llama.cpp randomizes this by default; Ollama renders stable [img-N] markers
+ 	// and rewrites them before forwarding the request.
+@@ -433,6 +440,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
+ 	}
+ 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+ 
++	params = appendCPUMoEArgs(params, launch.opts)
++
+ 	// Thread count — only pass if user explicitly set it.
+ 	// Default behavior: let llama-server auto-detect.
+ 	if launch.opts.NumThread > 0 {
+@@ -668,6 +677,15 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
+ 	return params
+ }
+ 
++// appendCPUMoEArgs keeps the MoE expert weights of the first num_cpu_moe
++// layers in system RAM (KESTREL).
++func appendCPUMoEArgs(params []string, opts api.Options) []string {
++	if opts.NumCPUMoE <= 0 {
++		return params
++	}
++	return append(params, "--n-cpu-moe", strconv.Itoa(opts.NumCPUMoE))
++}
++
+ func appendMainGPUArgs(params []string, opts api.Options) []string {
+ 	if opts.MainGPU == nil {
+ 		return params
+@@ -1002,6 +1020,7 @@ func NewLlamaServerRunner(
+ 	}
+ 	// Point the memory parsing writer at this runner so values are updated as logs stream in
+ 	memWriter.runner = s
++	s.cpuWeightOverride = cpuWeightOverrideConfigured(opts, serverEnvs)
+ 
+ 	if err := s.startProcess(); err != nil {
+ 		_ = s.removeSplitDirs()
+@@ -1012,6 +1031,31 @@ func NewLlamaServerRunner(
+ 	return s, nil
+ }
+ 
++// cpuWeightOverrideConfigured reports whether model weights are explicitly
++// pinned to system RAM by num_cpu_moe or by llama.cpp's own placement env vars
++// (which llama-server inherits from the Ollama server environment). KESTREL.
++func cpuWeightOverrideConfigured(opts api.Options, extraEnvs map[string]string) bool {
++	if opts.NumCPUMoE > 0 {
++		return true
++	}
++	lookup := func(k string) string {
++		if v, ok := extraEnvs[k]; ok {
++			return strings.TrimSpace(v)
++		}
++		return strings.TrimSpace(os.Getenv(k))
++	}
++	for _, k := range []string{"LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_N_CPU_FFN"} {
++		if n, err := strconv.Atoi(lookup(k)); err == nil && n > 0 {
++			return true
++		}
++	}
++	switch strings.ToLower(lookup("LLAMA_ARG_CPU_MOE")) {
++	case "1", "true", "on", "yes", "enabled":
++		return true
++	}
++	return lookup("LLAMA_ARG_OVERRIDE_TENSOR") != ""
++}
++
+ func cloneStringMap(src map[string]string) map[string]string {
+ 	dst := make(map[string]string, len(src))
+ 	for k, v := range src {
+@@ -1170,6 +1214,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
+ 	s.memCPUMappedModel = 0
+ 	s.gpuLayers = 0
+ 	s.gpuLayerOverflow = 0
++	s.cpuWeightOverrideLogged = false
+ 	for k := range s.vramByDevice {
+ 		delete(s.vramByDevice, k)
+ 	}
+@@ -1424,7 +1469,9 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
+ 			time.Sleep(time.Millisecond * 250)
+ 		default:
+ 			lastStatus = status
+-			time.Sleep(time.Millisecond * 250)
++			// KESTREL: was 250 ms. /health is cheap and is served by the
++			// HTTP thread while the model loads.
++			time.Sleep(time.Millisecond * 20)
+ 		}
+ 	}
+ }
+@@ -1632,6 +1679,9 @@ type llamaServerTimings struct {
+ 	PromptMS  float64 `json:"prompt_ms"`
+ 	PredictN  int     `json:"predicted_n"`
+ 	PredictMS float64 `json:"predicted_ms"`
++	// KESTREL: present only when speculative decoding drafted tokens.
++	DraftN         int `json:"draft_n"`
++	DraftNAccepted int `json:"draft_n_accepted"`
+ }
+ 
+ func (t llamaServerTimings) promptEvalCount() int {
+@@ -1864,6 +1914,8 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
+ 					PromptEvalDuration:    time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond)),
+ 					EvalCount:             lsResp.Timings.PredictN,
+ 					EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
++					DraftCount:            lsResp.Timings.DraftN,
++					DraftAcceptedCount:    lsResp.Timings.DraftNAccepted,
+ 				}
+ 				hasFinalResp = true
+ 			}
+@@ -2167,6 +2219,8 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
+ 				resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
+ 				resp.EvalCount = lsResp.Timings.PredictN
+ 				resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
++				resp.DraftCount = lsResp.Timings.DraftN
++				resp.DraftAcceptedCount = lsResp.Timings.DraftNAccepted
+ 				toolCalls, err := accumulatedToolCalls(toolCalls)
+ 				if err != nil {
+ 					return err
+@@ -2731,6 +2785,11 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
+ 	return result.Content, nil
+ }
+ 
++// ReapsProcessOnClose reports that Close SIGKILLs llama-server and waits for
++// the process to be reaped (KESTREL: lets the scheduler skip the slow VRAM
++// recovery polling).
++func (s *llamaServerRunner) ReapsProcessOnClose() bool { return true }
++
+ func (s *llamaServerRunner) Close() error {
+ 	return errors.Join(s.stopProcess(), s.removeSplitDirs())
+ }
+@@ -2807,6 +2866,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+ 	totalLayers := s.totalLayers
+ 	gpuLayers := s.gpuLayers
+ 	gpuLayerOverflow := s.gpuLayerOverflow
++	cpuWeightOverride := s.cpuWeightOverride || s.cpuWeightOverrideLogged
+ 	s.memoryMu.RUnlock()
+ 
+ 	if memTotal > 0 {
+@@ -2824,7 +2884,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+ 				total -= min(memCPUMappedModel, memModelFileBacked-modelSize)
+ 			}
+ 		}
+-		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
++		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 && !cpuWeightOverride {
+ 			total = vram
+ 		}
+ 		return total, vram
+@@ -2875,6 +2935,14 @@ type memoryParsingWriter struct {
+ 	inner   io.Writer
+ 	runner  *llamaServerRunner
+ 	buffers map[memoryBufferKey]memoryBuffer
++
++	// KESTREL: llama.cpp prints one line per backend buffer, so a single load
++	// can repeat a key (one CPU_Mapped line per contiguous mmap range when
++	// --n-cpu-moe/-ot splits the weights, one KV line per iSWA cache). Lines
++	// with the same key in an unbroken run are summed; a key that reappears
++	// after a different key starts over (fit probe -> final load).
++	lastKey    memoryBufferKey
++	hasLastKey bool
+ }
+ 
+ type memoryBufferKey struct {
+@@ -2899,7 +2967,9 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
+ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+ 
+ var (
+-	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
++	offloadedLayersRegex = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
++	// KESTREL: llama-model-loader debug line for -ot / --n-cpu-moe placements.
++	cpuOverrideRegex          = regexp.MustCompile(`buffer type overridden to CPU`)
+ 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+ )
+ 
+@@ -2953,6 +3023,9 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+ 					w.runner.totalLayers = total
+ 				}
+ 			}
++			if cpuOverrideRegex.Match(b) {
++				w.runner.cpuWeightOverrideLogged = true
++			}
+ 			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
+ 				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
+ 				if err == nil && overflowing > 0 {
+@@ -2965,11 +3038,17 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+ 					if w.buffers == nil {
+ 						w.buffers = make(map[memoryBufferKey]memoryBuffer)
+ 					}
+-					w.buffers[memoryBufferKey{
++					key := memoryBufferKey{
+ 						component: string(match[1]),
+ 						backend:   backendName,
+ 						kind:      string(match[3]),
+-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
++					}
++					bytes := uint64(mib * 1024 * 1024)
++					if w.hasLastKey && key == w.lastKey {
++						bytes += w.buffers[key].bytes
++					}
++					w.buffers[key] = memoryBuffer{bytes: bytes}
++					w.lastKey, w.hasLastKey = key, true
+ 					w.updateRunnerMemoryLocked()
+ 				}
+ 			}
+diff --git a/llm/server.go b/llm/server.go
+index d0b9039..a291136 100644
+--- a/llm/server.go
++++ b/llm/server.go
+@@ -246,6 +246,9 @@ type ChatResponse struct {
+ 	EvalCount             int           `json:"eval_count"`
+ 	EvalDuration          time.Duration `json:"eval_duration"`
+ 	Logprobs              []Logprob     `json:"logprobs,omitempty"`
++	// KESTREL: speculative decoding stats (llama-server draft_n / draft_n_accepted).
++	DraftCount         int `json:"draft_count,omitempty"`
++	DraftAcceptedCount int `json:"draft_accepted_count,omitempty"`
+ }
+ 
+ // DoneReason represents the reason why a completion response is done
+@@ -289,6 +292,9 @@ type CompletionResponse struct {
+ 	PromptEvalDuration    time.Duration `json:"prompt_eval_duration"`
+ 	EvalCount             int           `json:"eval_count"`
+ 	EvalDuration          time.Duration `json:"eval_duration"`
++	// KESTREL: speculative decoding stats (llama-server draft_n / draft_n_accepted).
++	DraftCount         int `json:"draft_count,omitempty"`
++	DraftAcceptedCount int `json:"draft_accepted_count,omitempty"`
+ 
+ 	// Logprobs contains log probability information if requested
+ 	Logprobs []Logprob `json:"logprobs,omitempty"`
+diff --git a/server/kestrel_sched_test.go b/server/kestrel_sched_test.go
+new file mode 100644
+index 0000000..68898cf
+--- /dev/null
++++ b/server/kestrel_sched_test.go
+@@ -0,0 +1,109 @@
++package server
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/ollama/ollama/ml"
++)
++
++type reapingMockLlm struct {
++	mockLlm
++	devs []ml.DeviceInfo
++}
++
++func (s *reapingMockLlm) ReapsProcessOnClose() bool { return true }
++func (s *reapingMockLlm) GetDeviceInfos(context.Context) []ml.DeviceInfo {
++	return append([]ml.DeviceInfo(nil), s.devs...)
++}
++
++func kestrelRunner(llama *reapingMockLlm) *runnerRef {
++	return &runnerRef{
++		llama:        llama,
++		gpus:         []ml.DeviceID{{ID: "0", Library: "ROCm"}},
++		discreteGPUs: true,
++		vramSize:     8 << 30,
++	}
++}
++
++func waitFinished(t *testing.T, ch chan any, within time.Duration) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(within):
++		t.Fatalf("VRAM recovery wait did not finish within %s", within)
++	}
++}
++
++func TestWaitForVRAMRecoveryFastPathPollsUntilRecovered(t *testing.T) {
++	t.Setenv("OLLAMA_VRAM_RECOVERY_WAIT", "")
++	var free atomic.Uint64
++	free.Store(4 << 30)
++	var slowCalls atomic.Int32
++	s := &Scheduler{
++		waitForRecovery: 5 * time.Second,
++		getGpuFn: func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
++			slowCalls.Add(1)
++			return nil
++		},
++		fastFreeFn: func(d []ml.DeviceInfo) ([]ml.DeviceInfo, bool) {
++			out := append([]ml.DeviceInfo(nil), d...)
++			out[0].FreeMemory = free.Load()
++			return out, true
++		},
++	}
++	llama := &reapingMockLlm{devs: []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, PCIID: "0000:03:00.0"}}}
++	finished := s.waitForVRAMRecovery(kestrelRunner(llama), nil)
++
++	// amdgpu may release the VRAM a little after the process is reaped.
++	select {
++	case <-finished:
++		t.Fatal("finished before VRAM recovered")
++	case <-time.After(60 * time.Millisecond):
++	}
++	free.Store(12 << 30)
++	waitFinished(t, finished, time.Second)
++	if n := slowCalls.Load(); n != 0 {
++		t.Fatalf("fast path made %d subprocess discovery calls", n)
++	}
++}
++
++func TestWaitForVRAMRecoveryFallsBackWithoutFastReading(t *testing.T) {
++	t.Setenv("OLLAMA_VRAM_RECOVERY_WAIT", "")
++	var slowCalls atomic.Int32
++	s := &Scheduler{
++		waitForRecovery: 300 * time.Millisecond,
++		getGpuFn: func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
++			slowCalls.Add(1)
++			return []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, TotalMemory: 16 << 30, FreeMemory: 4 << 30}}
++		},
++		fastFreeFn: func([]ml.DeviceInfo) ([]ml.DeviceInfo, bool) { return nil, false },
++	}
++	llama := &reapingMockLlm{}
++	waitFinished(t, s.waitForVRAMRecovery(kestrelRunner(llama), nil), 2*time.Second)
++	if slowCalls.Load() == 0 {
++		t.Fatal("expected the stock recovery loop when no fast reading exists")
++	}
++}
++
++func TestWaitForVRAMRecoveryKillSwitch(t *testing.T) {
++	t.Setenv("OLLAMA_VRAM_RECOVERY_WAIT", "1")
++	var fastCalls, slowCalls atomic.Int32
++	s := &Scheduler{
++		waitForRecovery: 300 * time.Millisecond,
++		getGpuFn: func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
++			slowCalls.Add(1)
++			return nil
++		},
++		fastFreeFn: func(d []ml.DeviceInfo) ([]ml.DeviceInfo, bool) {
++			fastCalls.Add(1)
++			return d, true
++		},
++	}
++	waitFinished(t, s.waitForVRAMRecovery(kestrelRunner(&reapingMockLlm{}), nil), 2*time.Second)
++	if fastCalls.Load() != 0 || slowCalls.Load() == 0 {
++		t.Fatalf("kill switch: fast=%d slow=%d", fastCalls.Load(), slowCalls.Load())
++	}
++}
+diff --git a/server/routes.go b/server/routes.go
+index fdf7a18..15e3d76 100644
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -772,6 +772,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 					PromptEvalDuration:    cr.PromptEvalDuration,
+ 					EvalCount:             cr.EvalCount,
+ 					EvalDuration:          cr.EvalDuration,
++					DraftCount:            cr.DraftCount,
++					DraftAcceptedCount:    cr.DraftAcceptedCount,
+ 				},
+ 				Logprobs: toAPILogprobs(cr.Logprobs),
+ 			}
+@@ -3344,6 +3346,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
+ 					PromptEvalDuration:    r.PromptEvalDuration,
+ 					EvalCount:             r.EvalCount,
+ 					EvalDuration:          r.EvalDuration,
++					DraftCount:            r.DraftCount,
++					DraftAcceptedCount:    r.DraftAcceptedCount,
+ 				},
+ 				Logprobs: toAPILogprobs(r.Logprobs),
+ 			}
+@@ -3507,6 +3511,8 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
+ 					PromptEvalDuration:    r.PromptEvalDuration,
+ 					EvalCount:             r.EvalCount,
+ 					EvalDuration:          r.EvalDuration,
++					DraftCount:            r.DraftCount,
++					DraftAcceptedCount:    r.DraftAcceptedCount,
+ 				},
+ 				Logprobs: toAPILogprobs(r.Logprobs),
+ 			}
+diff --git a/server/sched.go b/server/sched.go
+index 2c8d818..b2ba850 100644
+--- a/server/sched.go
++++ b/server/sched.go
+@@ -81,6 +81,10 @@ type Scheduler struct {
+ 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
+ 	getSystemInfoFn func() ml.SystemInfo
+ 	waitForRecovery time.Duration
++
++	// KESTREL: fastFreeFn re-reads free VRAM in-process (NVML / amdgpu
++	// sysfs); ok=false when any device cannot be read that way.
++	fastFreeFn func([]ml.DeviceInfo) ([]ml.DeviceInfo, bool)
+ }
+ 
+ // loadedModelsForName returns models still owned by loaded runners. The models
+@@ -134,6 +138,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
+ 		getGpuFn:        discover.GPUDevices,
+ 		getSystemInfoFn: discover.GetSystemInfo,
+ 		waitForRecovery: 5 * time.Second,
++		fastFreeFn:      discover.FastFreeMemory,
+ 	}
+ 	sched.loadFn = sched.load
+ 	return sched
+@@ -1492,6 +1497,18 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
+ 		slog.Debug("no need to wait for VRAM recovery", "runner", runner)
+ 		return finished
+ 	}
++	// KESTREL: llama-server runners are SIGKILLed and reaped synchronously in
++	// runner.unload(), so there is nothing to wait for on NVIDIA and at most a
++	// short driver-side release on amdgpu. Watch that with the cheap in-process
++	// reading instead of a 250 ms tick plus a ~0.65 s subprocess discovery per
++	// tick. Without a fast reading, keep the stock loop below.
++	if !envconfig.VRAMRecoveryWait() {
++		if r, ok := runner.llama.(interface{ ReapsProcessOnClose() bool }); ok && r.ReapsProcessOnClose() {
++			if fast := s.waitForReapedRunnerVRAM(runner); fast != nil {
++				return fast
++			}
++		}
++	}
+ 	start := time.Now()
+ 
+ 	// Establish a baseline before we unload
+@@ -1542,6 +1559,60 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
+ 	return finished
+ }
+ 
++// waitForReapedRunnerVRAM polls the in-process free-VRAM reading every 10 ms
++// until ~75% of the runner's VRAM is back, or s.waitForRecovery elapses. It
++// returns nil when no fast reading is available for the runner's devices.
++func (s *Scheduler) waitForReapedRunnerVRAM(runner *runnerRef) chan any {
++	if s.fastFreeFn == nil || runner.llama == nil {
++		return nil
++	}
++	devs := runner.llama.GetDeviceInfos(context.Background())
++	before, ok := s.fastFreeFn(devs)
++	if !ok {
++		slog.Debug("no fast VRAM reading for runner devices, using stock recovery wait", "runner", runner)
++		return nil
++	}
++	var freeBefore uint64
++	for _, d := range before {
++		freeBefore += d.FreeMemory
++	}
++	want := uint64(float64(runner.vramSize) * 0.75)
++	start := time.Now()
++	finished := make(chan any, 1)
++	if want == 0 {
++		finished <- struct{}{}
++		return finished
++	}
++	go func() {
++		ticker := time.NewTicker(10 * time.Millisecond)
++		defer ticker.Stop()
++		deadline := time.After(s.waitForRecovery)
++		for {
++			select {
++			case <-ticker.C:
++				now, ok := s.fastFreeFn(devs)
++				if !ok {
++					continue
++				}
++				var freeNow uint64
++				for _, d := range now {
++					freeNow += d.FreeMemory
++				}
++				if freeNow > freeBefore && freeNow-freeBefore >= want {
++					slog.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.3f seconds (fast)", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeBefore), "free_now", format.HumanBytes2(freeNow), "runner", runner)
++					finished <- struct{}{}
++					return
++				}
++			case <-deadline:
++				slog.Debug("gpu VRAM usage didn't recover within timeout (fast)", "seconds", time.Since(start).Seconds(), "runner", runner)
++				finished <- struct{}{}
++				return
++			}
++		}
++	}()
++	return finished
++}
++
+ // LogValue may run from goroutines that already hold refMu (see the scheduler
+ // debug logs), so the unload-mutable fields are read only under TryLock and
+ // omitted when the lock is contended.
