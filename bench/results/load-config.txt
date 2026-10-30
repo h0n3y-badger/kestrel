@@ -1,0 +1,30 @@
+## base r1
+load qwen3:8b                median   1.69 s   min   1.67   max   1.71
+load gpt-oss:20b             median   3.02 s   min   3.00   max   3.02
+switch ->gpt-oss:20b         median   3.92 s   min   3.91   max   3.97
+switch ->qwen3:8b            median   2.61 s   min   2.56   max   2.61
+## LLAMA_ARG_FIT=off r1
+load qwen3:8b                median   1.67 s   min   1.66   max   1.69
+load gpt-oss:20b             median   2.65 s   min   2.64   max   2.66
+switch ->gpt-oss:20b         median   3.60 s   min   3.58   max   3.63
+switch ->qwen3:8b            median   2.61 s   min   2.52   max   2.62
+## LLAMA_ARG_LOAD_MODE=none r1
+load qwen3:8b                median   1.68 s   min   1.68   max   1.80
+load gpt-oss:20b             median   2.98 s   min   2.94   max   3.00
+switch ->gpt-oss:20b         median   3.78 s   min   3.70   max   3.81
+switch ->qwen3:8b            median   2.80 s   min   2.59   max   2.85
+## base r2
+load qwen3:8b                median   1.69 s   min   1.67   max   1.69
+load gpt-oss:20b             median   3.02 s   min   2.95   max   3.05
+switch ->gpt-oss:20b         median   3.94 s   min   3.92   max   3.96
+switch ->qwen3:8b            median   2.61 s   min   2.58   max   2.61
+## LLAMA_ARG_FIT=off r2
+load qwen3:8b                median   1.67 s   min   1.60   max   1.69
+load gpt-oss:20b             median   2.66 s   min   2.66   max   2.66
+switch ->gpt-oss:20b         median   3.60 s   min   3.59   max   3.60
+switch ->qwen3:8b            median   2.59 s   min   2.54   max   2.61
+## LLAMA_ARG_LOAD_MODE=none r2
+load qwen3:8b                median   1.69 s   min   1.68   max   1.86
+load gpt-oss:20b             median   3.01 s   min   3.00   max   3.01
+switch ->gpt-oss:20b         median   3.81 s   min   3.73   max   3.82
+switch ->qwen3:8b            median   2.86 s   min   2.62   max   2.89

@@ -47,9 +47,12 @@ def nonce():
     return "session-%08x" % random.getrandbits(32)
 
 
+EXTRA = {}  # top-level request fields applied to every chat request (e.g. truncate)
+
+
 def chat_stream(host, model, messages, options, think, keep_alive="30m"):
     """Stream one /api/chat request; return (ttft_s, wall_s, final_chunk)."""
-    body = {"model": model, "messages": messages, "stream": True, "options": options, "keep_alive": keep_alive}
+    body = {"model": model, "messages": messages, "stream": True, "options": options, "keep_alive": keep_alive, **EXTRA}
     if think is not None:
         body["think"] = think
     t0 = time.perf_counter()
@@ -72,6 +75,23 @@ def rate(count, dur_ns):
     return count / (dur_ns / 1e9) if count and dur_ns else float("nan")
 
 
+def pp_rate(fin):
+    # prompt_eval_count includes cached tokens; prompt_eval_duration covers only the uncached ones.
+    return rate(fin.get("prompt_eval_count", 0) - fin.get("prompt_eval_cached_count", 0), fin.get("prompt_eval_duration"))
+
+
+def tg_rate(fin):
+    # The first generated token comes out of the prompt batch; eval_duration covers the other n-1.
+    if fin.get("eval_count", 0) < 16:
+        return None  # stopped almost at once (EOS): no usable rate
+    return rate(fin.get("eval_count", 0) - 1, fin.get("eval_duration"))
+
+
+def med(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else float("nan")
+
+
 def unload(host, model):
     post(host, "/api/generate", {"model": model, "keep_alive": 0})
     for _ in range(100):
@@ -91,7 +111,7 @@ def gpu_mem_used_mib():
         return None
 
 
-def bench_model(host, model, options, runs, pp_tokens, gen_tokens, think, tg_depth=0):
+def bench_model(host, model, options, runs, pp_tokens, gen_tokens, think, tg_depth=0, tg_task="story"):
     res = {"model": model, "options": options, "think": think}
 
     # Cold load: unload, then time an empty generate (which loads the model and returns).
@@ -119,7 +139,7 @@ def bench_model(host, model, options, runs, pp_tokens, gen_tokens, think, tg_dep
         # Prompt processing: long prompt, generate 1 token.
         msgs = [{"role": "user", "content": nonce() + "\n" + filler(pp_chars) + "\nSummarize the code above."}]
         t, wall, fin = chat_stream(host, model, msgs, {**options, "num_predict": 1}, think)
-        pp.append(rate(fin.get("prompt_eval_count"), fin.get("prompt_eval_duration")))
+        pp.append(pp_rate(fin))
         pp_counts.append(fin.get("prompt_eval_count"))
 
         # Follow-up turn on the same long prefix: shows whether the KV cache is reused.
@@ -127,7 +147,7 @@ def bench_model(host, model, options, runs, pp_tokens, gen_tokens, think, tg_dep
                  {"role": "user", "content": "Name one class it defines."}]
         t, wall, fin = chat_stream(host, model, msgs, {**options, "num_predict": 16}, think)
         ttft_turn2.append(t)
-        turn2_prefill.append(fin.get("prompt_eval_count"))
+        turn2_prefill.append(fin.get("prompt_eval_count", 0) - fin.get("prompt_eval_cached_count", 0))
 
         # TTFT: medium prompt (~1/4 of pp prompt), first visible token (content or thinking).
         msgs = [{"role": "user", "content": nonce() + "\n" + filler(pp_chars // 4) + "\nIn one sentence, what is this?"}]
@@ -136,16 +156,22 @@ def bench_model(host, model, options, runs, pp_tokens, gen_tokens, think, tg_dep
 
         # Generation: short prompt, long output.
         depth = ("\n" + filler(int(tg_depth * 3.6)) + "\nIgnore the code above. ") if tg_depth else " "
-        msgs = [{"role": "user", "content": nonce() + depth + "Write a long, detailed story about a lighthouse keeper. Do not stop early."}]
+        if tg_task == "code":
+            # Mostly copies its input: the case n-gram speculative decoding is built for.
+            ask = ("Rewrite the code above in full, unchanged except that every `self` parameter is renamed "
+                   "to `this`. Output only the code.")
+            msgs = [{"role": "user", "content": nonce() + "\n" + filler(6000) + "\n" + ask}]
+        else:
+            msgs = [{"role": "user", "content": nonce() + depth + "Write a long, detailed story about a lighthouse keeper. Do not stop early."}]
         t, wall, fin = chat_stream(host, model, msgs, {**options, "num_predict": gen_tokens}, think)
-        tg.append(rate(fin.get("eval_count"), fin.get("eval_duration")))
+        tg.append(tg_rate(fin))
         tg_counts.append(fin.get("eval_count"))
 
     res.update({
-        "pp_tok_s": statistics.median(pp), "pp_all": pp, "pp_prompt_tokens": pp_counts,
-        "tg_tok_s": statistics.median(tg), "tg_all": tg, "tg_tokens": tg_counts,
-        "ttft_s": statistics.median(ttft), "ttft_all": ttft,
-        "ttft_turn2_s": statistics.median(ttft_turn2), "turn2_prefill_tokens": turn2_prefill,
+        "pp_tok_s": med(pp), "pp_all": pp, "pp_prompt_tokens": pp_counts,
+        "tg_tok_s": med(tg), "tg_all": tg, "tg_tokens": tg_counts,
+        "ttft_s": med(ttft), "ttft_all": ttft,
+        "ttft_turn2_s": med(ttft_turn2), "turn2_prefill_tokens": turn2_prefill,
     })
     return res
 
@@ -160,16 +186,20 @@ def main():
     ap.add_argument("--pp-tokens", type=int, default=4000)
     ap.add_argument("--gen-tokens", type=int, default=256)
     ap.add_argument("--tg-depth", type=int, default=0, help="approx. tokens of context before the generation test")
+    ap.add_argument("--tg-task", choices=["story", "code"], default="story")
+    ap.add_argument("--truncate", choices=["true", "false"], help="send top-level truncate (default: omit)")
     ap.add_argument("--label", default="")
     ap.add_argument("--json", help="append results as JSON lines to this file")
     a = ap.parse_args()
 
     options = json.loads(a.options)
+    if a.truncate:
+        EXTRA["truncate"] = a.truncate == "true"
     think = {"true": True, "false": False}.get(a.think, a.think)
     print(f"{'label':<14} {'model':<28} {'pp t/s':>8} {'tg t/s':>7} {'ttft s':>7} {'turn2 s':>8} {'t2 pf':>6} "
           f"{'load s':>7} {'GPU GB':>7} {'CPU GB':>7} {'ctx':>6}")
     for model in a.models:
-        r = bench_model(a.host, model, options, a.runs, a.pp_tokens, a.gen_tokens, think, a.tg_depth)
+        r = bench_model(a.host, model, options, a.runs, a.pp_tokens, a.gen_tokens, think, a.tg_depth, a.tg_task)
         r["label"] = a.label
         vram = (r.get("size_vram_bytes") or 0) / 1e9
         cpu = ((r.get("size_bytes") or 0) - (r.get("size_vram_bytes") or 0)) / 1e9
