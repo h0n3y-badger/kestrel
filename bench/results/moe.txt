@@ -1,0 +1,33 @@
+fit            gpt-oss:20b                      3471    90.6   0.339    0.136     22    5.03   11.01    1.32 131072
+load_tensors:   CPU_Mapped model buffer size =   134.82 MiB load_tensors:   CPU_Mapped model buffer size =  1104.61 MiB load_tensors:        CUDA0 model buffer size = 10148.79 MiB 
+layers22       gpt-oss:20b                      3024    86.7   0.380    0.145     22    2.93   11.65    1.32 131072
+load_tensors:   CPU_Mapped model buffer size =  1366.51 MiB load_tensors:   CPU_Mapped model buffer size =  1104.61 MiB load_tensors:        CUDA0 model buffer size = 10670.17 MiB 
+ncmoe3         gpt-oss:20b                      3383   108.2   0.330    0.118     22    2.95   11.71    0.00 131072
+load_tensors:   CPU_Mapped model buffer size =   134.82 MiB load_tensors:   CPU_Mapped model buffer size =  1104.61 MiB load_tensors:        CUDA0 model buffer size = 10823.26 MiB 
+Traceback (most recent call last):
+  File "/home/h0n3y-badger/Projects/kestrel/bench/olbench.py", line 215, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/home/h0n3y-badger/Projects/kestrel/bench/olbench.py", line 202, in main
+    r = bench_model(a.host, model, options, a.runs, a.pp_tokens, a.gen_tokens, think, a.tg_depth, a.tg_task)
+  File "/home/h0n3y-badger/Projects/kestrel/bench/olbench.py", line 120, in bench_model
+    r = post(host, "/api/generate", {"model": model, "options": options, "keep_alive": "30m"})
+  File "/home/h0n3y-badger/Projects/kestrel/bench/olbench.py", line 28, in post
+    resp = urllib.request.urlopen(req, timeout=timeout)
+  File "/usr/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 493, in open
+    response = meth(req, response)
+  File "/usr/lib/python3.14/urllib/request.py", line 602, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/usr/lib/python3.14/urllib/request.py", line 531, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.14/urllib/request.py", line 611, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+load_tensors:   CPU_Mapped model buffer size =   134.82 MiB load_tensors:   CPU_Mapped model buffer size =  1104.61 MiB load_tensors:        CUDA0 model buffer size = 11227.73 MiB 
