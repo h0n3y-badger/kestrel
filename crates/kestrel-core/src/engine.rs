@@ -1,0 +1,553 @@
+//! Runs one assistant reply: streaming, safeguards, tool calls with approvals,
+//! audit logging and persistence.
+
+use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, ToolCallVerdict};
+use crate::ollama::{ChatRequest, Message, Ollama, ShowResponse, ToolCall};
+use crate::sandbox;
+use crate::settings::{AppSettings, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling};
+use crate::store::Store;
+use crate::tools::{self, Gate, arg_bool, arg_i64, arg_str, policy::Policy};
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    Start { round: u32, model: String },
+    Thinking { text: String },
+    Content { text: String },
+    ToolCall { call_id: String, name: String, args: Value, needs_approval: bool },
+    ToolResult { call_id: String, name: String, ok: bool, decision: String, output: String },
+    MemoryLookup { call_id: String, kind: String, query: String, method: String, hits: Value },
+    Stopped { reason: StopReason, message: String },
+    /// Something the user should know that isn't an error (shown inline).
+    Notice { message: String },
+    Error { message: String },
+    Done { stats: TurnStats },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TurnStats {
+    pub rounds: u32,
+    pub tool_calls: u32,
+    pub thinking_tokens: u64,
+    pub answer_tokens: u64,
+    pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
+    pub eval_tokens_per_s: f64,
+    pub prompt_tokens_per_s: f64,
+    pub ttft_ms: u64,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub chat_id: i64,
+    pub tool: String,
+    pub title: String,
+    pub path: Option<String>,
+    pub diff: Option<String>,
+    pub command: Option<String>,
+    pub details: String,
+}
+
+pub trait EventSink: Send + Sync {
+    fn emit(&self, chat_id: i64, ev: TurnEvent);
+}
+
+pub trait Approver: Send + Sync {
+    /// Ask the user about one action. `true` = approved for this call only.
+    fn approve<'a>(&'a self, req: ApprovalRequest) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+}
+
+pub struct Engine {
+    pub store: Arc<Store>,
+}
+
+struct Ctx<'a> {
+    chat_id: i64,
+    settings: &'a AppSettings,
+    policy: &'a Policy,
+    ollama: &'a Ollama,
+    sink: &'a dyn EventSink,
+    approver: &'a dyn Approver,
+    cancel: &'a CancellationToken,
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}
+
+/// Settings that apply to a chat right now, with their sources.
+pub struct Effective {
+    pub model_settings: ModelSettings,
+    pub resolved: Vec<Resolved>,
+    pub system_prompt: String,
+}
+
+impl Engine {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+
+    pub fn app_settings(&self) -> Result<AppSettings> {
+        self.store.get_setting("app")
+    }
+
+    pub fn model_settings(&self, model: &str) -> Result<ModelSettings> {
+        Ok(self.store.model_settings(model)?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    pub fn effective(&self, chat_id: i64) -> Result<Effective> {
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        let ms = self.model_settings(&chat.model)?;
+        let preset: Option<PresetValue> = match chat.preset_id {
+            Some(id) => self.store.preset(id)?.and_then(|p| serde_json::from_value(p.value).ok()),
+            None => None,
+        };
+        let chat_over = serde_json::from_value(chat.overrides.clone()).unwrap_or_default();
+        let resolved = resolve_sampling(&ms.sampling, preset.as_ref().map(|p| &p.sampling), &chat_over);
+        let system_prompt = if !chat.system_prompt.is_empty() {
+            chat.system_prompt.clone()
+        } else if let Some(s) = preset.as_ref().and_then(|p| p.system_prompt.clone()).filter(|s| !s.is_empty()) {
+            s
+        } else {
+            ms.system_prompt.clone().unwrap_or_default()
+        };
+        Ok(Effective { model_settings: ms, resolved, system_prompt })
+    }
+
+    /// Load the model with exactly the load options chats will use, so the first
+    /// message doesn't trigger a reload.
+    pub async fn preload(&self, model: &str) -> Result<()> {
+        let s = self.app_settings()?;
+        let ms = self.model_settings(model)?;
+        Ollama::new(&s.ollama_host).load(model, &ms.load_options(), json!(s.keep_alive)).await
+    }
+
+    fn history(&self, chat_id: i64, system: &str) -> Result<Vec<Message>> {
+        let mut msgs = Vec::new();
+        if !system.is_empty() {
+            msgs.push(Message::new("system", system));
+        }
+        for m in self.store.messages(chat_id)? {
+            msgs.push(Message {
+                role: m.role,
+                content: m.content,
+                // Earlier thinking is not sent back: models are trained without it.
+                thinking: None,
+                tool_calls: m.tool_calls.and_then(|v| serde_json::from_value(v).ok()),
+                tool_name: m.tool_name,
+            });
+        }
+        Ok(msgs)
+    }
+
+    /// Run one reply. `user_text = None` regenerates from the current history.
+    pub async fn run_turn(
+        &self,
+        chat_id: i64,
+        user_text: Option<&str>,
+        sink: &dyn EventSink,
+        approver: &dyn Approver,
+        cancel: CancellationToken,
+    ) -> Result<TurnStats> {
+        let settings = self.app_settings()?;
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        let eff = self.effective(chat_id)?;
+        let ollama = Ollama::new(&settings.ollama_host);
+        let policy = Policy::new(&settings.policy)?;
+        let show: ShowResponse = ollama.show(&chat.model, false).await.unwrap_or_default();
+
+        if let Some(text) = user_text {
+            self.store.add_message(chat_id, "user", text, None, None, None, &json!({}))?;
+            if self.store.messages(chat_id)?.len() == 1 && chat.title == "New chat" {
+                let mut c = chat.clone();
+                c.title = short(text.lines().next().unwrap_or(text).trim(), 60);
+                self.store.update_chat(&c)?;
+            }
+        }
+        self.store.touch_chat(chat_id)?;
+
+        let (mut options, mut think) = request_options(&eff.model_settings, &eff.resolved);
+        if !show.capabilities.is_empty() && !show.has_capability("thinking") {
+            think = None; // Ollama returns 400 for think on a non-thinking model
+        }
+        let tools = (show.has_capability("tools")).then(|| tools::definitions(&settings)).filter(|t| !t.is_empty());
+        let ctx = Ctx {
+            chat_id,
+            settings: &settings,
+            policy: &policy,
+            ollama: &ollama,
+            sink,
+            approver,
+            cancel: &cancel,
+        };
+
+        let b: &Budgets = &settings.budgets;
+        let started = Instant::now();
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds.max(1));
+        let mut stats = TurnStats::default();
+        let mut tracker = ToolCallTracker::default();
+        let mut think_det = RepetitionDetector::new(settings.repetition.clone(), true);
+
+        let mut round = 0;
+        loop {
+            round += 1;
+            stats.rounds = round;
+            sink.emit(chat_id, TurnEvent::Start { round, model: chat.model.clone() });
+            let used = stats.thinking_tokens + stats.answer_tokens;
+            if b.total_tokens > 0 {
+                options.insert("num_predict".into(), json!(b.total_tokens.saturating_sub(used).max(1)));
+            }
+            let req = ChatRequest {
+                model: chat.model.clone(),
+                messages: self.history(chat_id, &eff.system_prompt)?,
+                tools: tools.clone(),
+                think: think.clone(),
+                options: options.clone(),
+                keep_alive: Some(json!(settings.keep_alive)),
+                stream: true,
+            };
+            let mut answer_det = RepetitionDetector::new(settings.repetition.clone(), false);
+            let (mut content, mut thinking) = (String::new(), String::new());
+            let mut calls: Vec<ToolCall> = Vec::new();
+            let mut stop: Option<StopReason> = None;
+            let req_start = Instant::now();
+
+            let stream = tokio::select! {
+                s = ollama.chat_stream(&req) => s,
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
+            };
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(e) if cancel.is_cancelled() => {
+                    let _ = e;
+                    stop = Some(StopReason::User);
+                    Box::pin(futures_util::stream::empty())
+                }
+                Err(e) => {
+                    sink.emit(chat_id, TurnEvent::Error { message: format!("{e:#}") });
+                    return Err(e);
+                }
+            };
+            let mut round_eval: Option<(u64, u64)> = None;
+            let mut swallowed: Option<u64> = None;
+            while stop.is_none() {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => { stop = Some(StopReason::User); break; }
+                    _ = tokio::time::sleep_until(deadline) => { stop = Some(StopReason::Timeout { seconds: b.wall_seconds }); break; }
+                    n = stream.next() => n,
+                };
+                let Some(chunk) = next else { break };
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        sink.emit(chat_id, TurnEvent::Error { message: format!("{e:#}") });
+                        break;
+                    }
+                };
+                if let Some(m) = &chunk.message {
+                    if let Some(t) = m.thinking.as_deref().filter(|t| !t.is_empty()) {
+                        if stats.ttft_ms == 0 {
+                            stats.ttft_ms = req_start.elapsed().as_millis() as u64;
+                        }
+                        stats.thinking_tokens += 1;
+                        thinking.push_str(t);
+                        sink.emit(chat_id, TurnEvent::Thinking { text: t.to_string() });
+                        if let Some(hit) = think_det.push(t) {
+                            stop = Some(StopReason::Repetition { stream: "thinking", hit });
+                        } else if b.thinking_tokens > 0 && stats.thinking_tokens >= b.thinking_tokens {
+                            stop = Some(StopReason::ThinkingBudget { limit: b.thinking_tokens });
+                        }
+                    }
+                    if !m.content.is_empty() {
+                        if stats.ttft_ms == 0 {
+                            stats.ttft_ms = req_start.elapsed().as_millis() as u64;
+                        }
+                        stats.answer_tokens += 1;
+                        content.push_str(&m.content);
+                        sink.emit(chat_id, TurnEvent::Content { text: m.content.clone() });
+                        if let Some(hit) = answer_det.push(&m.content) {
+                            stop = Some(StopReason::Repetition { stream: "answer", hit });
+                        }
+                    }
+                    if let Some(tc) = &m.tool_calls {
+                        calls.extend(tc.iter().cloned());
+                    }
+                    if stop.is_none() && b.total_tokens > 0 && stats.thinking_tokens + stats.answer_tokens >= b.total_tokens {
+                        stop = Some(StopReason::TotalBudget { limit: b.total_tokens });
+                    }
+                }
+                if chunk.done {
+                    stats.prompt_tokens += chunk.prompt_eval_count.unwrap_or(0);
+                    stats.cached_prompt_tokens += chunk.prompt_eval_cached_count.unwrap_or(0);
+                    let fresh = chunk.prompt_eval_count.unwrap_or(0).saturating_sub(chunk.prompt_eval_cached_count.unwrap_or(0));
+                    if let Some(d) = chunk.prompt_eval_duration.filter(|d| *d > 0) {
+                        stats.prompt_tokens_per_s = fresh as f64 / (d as f64 / 1e9);
+                    }
+                    round_eval = chunk.eval_count.zip(chunk.eval_duration);
+                    if content.is_empty() && thinking.is_empty() && calls.is_empty() {
+                        swallowed = chunk.eval_count.filter(|n| *n > 1);
+                    }
+                    if chunk.done_reason.as_deref() == Some("length") && b.total_tokens > 0 {
+                        stop = Some(StopReason::TotalBudget { limit: b.total_tokens });
+                    }
+                }
+            }
+            drop(stream); // closes the connection: Ollama stops generating
+            if let Some((n, d)) = round_eval.filter(|(n, d)| *n > 1 && *d > 0) {
+                stats.eval_tokens_per_s = (n - 1) as f64 / (d as f64 / 1e9);
+            }
+
+            let mut meta = json!({"round": round});
+            if let Some(n) = swallowed {
+                let message = format!(
+                    "The model generated {n} tokens that Ollama did not return as text or a tool call \
+                     (usually a malformed tool call). Try again, or turn tools off for this chat."
+                );
+                meta["notice"] = json!(message);
+                sink.emit(chat_id, TurnEvent::Notice { message });
+            }
+            if let Some(r) = &stop {
+                meta["stop"] = json!({"reason": r, "message": r.message()});
+            }
+            let tc_value = (!calls.is_empty() && stop.is_none()).then(|| serde_json::to_value(&calls).unwrap());
+            if !content.is_empty() || !thinking.is_empty() || tc_value.is_some() || stop.is_some() || swallowed.is_some() {
+                self.store.add_message(
+                    chat_id,
+                    "assistant",
+                    &content,
+                    (!thinking.is_empty()).then_some(thinking.as_str()),
+                    tc_value.as_ref(),
+                    None,
+                    &meta,
+                )?;
+            }
+            if let Some(r) = stop {
+                stats.wall_ms = started.elapsed().as_millis() as u64;
+                sink.emit(chat_id, TurnEvent::Stopped { message: r.message(), reason: r });
+                sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                return Ok(stats);
+            }
+            if calls.is_empty() {
+                break;
+            }
+
+            for (i, call) in calls.iter().enumerate() {
+                let name = call.function.name.clone();
+                let args = call.function.arguments.clone();
+                let call_id = call.id.clone().unwrap_or_else(|| format!("r{round}c{i}"));
+                stats.tool_calls += 1;
+                let verdict = tracker.check(&name, &args, b.tool_calls);
+                if let ToolCallVerdict::Stop(r) = verdict {
+                    self.store.audit(Some(chat_id), Some(&chat.model), &name, &args, "refused", false, &r.message())?;
+                    stats.wall_ms = started.elapsed().as_millis() as u64;
+                    self.store.add_message(chat_id, "assistant", "", None, None, None, &json!({"stop": {"reason": r, "message": r.message()}}))?;
+                    sink.emit(chat_id, TurnEvent::Stopped { message: r.message(), reason: r });
+                    sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                    return Ok(stats);
+                }
+                sink.emit(
+                    chat_id,
+                    TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: tools::gate(&name) == Gate::Approve },
+                );
+                let (ok, decision, output) = if matches!(verdict, ToolCallVerdict::Duplicate) {
+                    (false, "refused".to_string(), "error: this exact call (same tool, same arguments) was already made in this reply; use its earlier result instead of repeating it".to_string())
+                } else {
+                    let wait_start = tokio::time::Instant::now();
+                    let r = self.execute(&ctx, &call_id, &name, &args).await;
+                    // Time spent waiting for the user doesn't count against the wall clock.
+                    if tools::gate(&name) == Gate::Approve {
+                        deadline += wait_start.elapsed();
+                    }
+                    r
+                };
+                self.store.audit(Some(chat_id), Some(&chat.model), &name, &args, &decision, ok, &output)?;
+                sink.emit(chat_id, TurnEvent::ToolResult { call_id, name: name.clone(), ok, decision: decision.clone(), output: short(&output, 4000) });
+                self.store.add_message(chat_id, "tool", &output, None, None, Some(&name), &json!({"decision": decision, "ok": ok, "args": args}))?;
+                if cancel.is_cancelled() {
+                    stats.wall_ms = started.elapsed().as_millis() as u64;
+                    sink.emit(chat_id, TurnEvent::Stopped { message: StopReason::User.message(), reason: StopReason::User });
+                    sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                    return Ok(stats);
+                }
+            }
+        }
+        stats.wall_ms = started.elapsed().as_millis() as u64;
+        sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+        Ok(stats)
+    }
+
+    async fn ask(&self, ctx: &Ctx<'_>, req: ApprovalRequest) -> bool {
+        tokio::select! {
+            ok = ctx.approver.approve(req) => ok,
+            _ = ctx.cancel.cancelled() => false,
+        }
+    }
+
+    /// Run one tool call. Returns (ok, decision, output for the model).
+    async fn execute(&self, ctx: &Ctx<'_>, call_id: &str, name: &str, args: &Value) -> (bool, String, String) {
+        let cwd = tools::policy::expand_home(&ctx.settings.shell.cwd, ctx.policy.home());
+        let res: Result<(String, String)> = async {
+            match name {
+                "list_dir" => {
+                    let p = arg_str(args, &["path", "dir", "directory"]).unwrap_or_else(|| "~".into());
+                    Ok(("auto".into(), tools::fs::list_dir(ctx.policy, &p, &cwd)?))
+                }
+                "read_file" => {
+                    let p = arg_str(args, &["path", "file"]).context("missing path")?;
+                    let off = arg_i64(args, "offset_line").unwrap_or(1).max(1) as usize;
+                    let max = arg_i64(args, "max_lines").unwrap_or(0).max(0) as usize;
+                    Ok(("auto".into(), tools::fs::read_file(ctx.policy, &p, &cwd, off, max)?))
+                }
+                "search_files" => {
+                    let p = arg_str(args, &["path", "dir", "root"]).unwrap_or_else(|| "~".into());
+                    let q = arg_str(args, &["query", "pattern"]).context("missing query")?;
+                    let glob = arg_str(args, &["glob"]);
+                    Ok(("auto".into(), tools::fs::search_files(ctx.policy, &p, &cwd, &q, arg_bool(args, "regex"), glob.as_deref())?))
+                }
+                "write_file" => {
+                    let p = arg_str(args, &["path", "file"]).context("missing path")?;
+                    let content = arg_str(args, &["content", "text"]).context("missing content")?;
+                    let w = tools::fs::prepare_write(ctx.policy, &p, &cwd, &content)?;
+                    let req = ApprovalRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        chat_id: ctx.chat_id,
+                        tool: name.into(),
+                        title: if w.existed { "Overwrite file?".into() } else { "Create file?".into() },
+                        path: Some(w.path.display().to_string()),
+                        diff: Some(w.diff.clone()),
+                        command: None,
+                        details: format!("{} bytes", content.len()),
+                    };
+                    if !self.ask(ctx, req).await {
+                        return Ok(("denied".into(), "the user declined this write".into()));
+                    }
+                    Ok(("approved".into(), tools::fs::commit_write(ctx.policy, &w)?))
+                }
+                "run_shell" => {
+                    let cmd = arg_str(args, &["command", "cmd"]).context("missing command")?;
+                    sandbox::check_command(&cmd)?;
+                    let s = &ctx.settings.shell;
+                    let req = ApprovalRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        chat_id: ctx.chat_id,
+                        tool: name.into(),
+                        title: "Run this command?".into(),
+                        path: None,
+                        diff: None,
+                        command: Some(cmd.clone()),
+                        details: format!(
+                            "Sandboxed: read-only filesystem, no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
+                            s.tmp_size_mb, s.timeout_secs, s.max_output_bytes / 1024, cwd.display()
+                        ),
+                    };
+                    if !self.ask(ctx, req).await {
+                        return Ok(("denied".into(), "the user declined to run this command".into()));
+                    }
+                    let out = sandbox::run(&cmd, ctx.policy, s).await?;
+                    let mut text = format!("exit code: {}\n", out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "killed".into()));
+                    if out.timed_out {
+                        text.push_str(&format!("timed out after {} s\n", s.timeout_secs));
+                    }
+                    if !out.stdout.is_empty() {
+                        text.push_str(&format!("stdout:\n{}\n", out.stdout));
+                    }
+                    if !out.stderr.is_empty() {
+                        text.push_str(&format!("stderr:\n{}\n", out.stderr));
+                    }
+                    if out.truncated {
+                        text.push_str("(output truncated)\n");
+                    }
+                    Ok(("approved".into(), text))
+                }
+                "search_memory" => {
+                    let q = arg_str(args, &["query", "q"]).context("missing query")?;
+                    let r = tools::memory::search(&self.store, ctx.ollama, &ctx.settings.embedding_model, &q, 6).await?;
+                    ctx.sink.emit(
+                        ctx.chat_id,
+                        TurnEvent::MemoryLookup { call_id: call_id.into(), kind: "search".into(), query: q.clone(), method: r.method.clone(), hits: json!(r.hits) },
+                    );
+                    let text = if r.hits.is_empty() {
+                        "no matching notes".to_string()
+                    } else {
+                        r.hits.iter().map(|h| format!("[note {}] {} — {}", h.id, h.title, h.snippet)).collect::<Vec<_>>().join("\n")
+                    };
+                    Ok(("auto".into(), text))
+                }
+                "read_note" => {
+                    let id = arg_i64(args, "id").context("missing id")?;
+                    let n = self.store.note(id)?.with_context(|| format!("no note with id {id}"))?;
+                    ctx.sink.emit(
+                        ctx.chat_id,
+                        TurnEvent::MemoryLookup { call_id: call_id.into(), kind: "read".into(), query: format!("note {id}"), method: "id".into(), hits: json!([{"id": n.id, "title": n.title}]) },
+                    );
+                    Ok(("auto".into(), format!("# {}\n\n{}", n.title, n.body)))
+                }
+                "create_note" | "update_note" => {
+                    let body = arg_str(args, &["body", "content", "text"]).context("missing body")?;
+                    let (old_title, old_body, id) = if name == "update_note" {
+                        let id = arg_i64(args, "id").context("missing id")?;
+                        let n = self.store.note(id)?.with_context(|| format!("no note with id {id}"))?;
+                        (n.title, n.body, Some(id))
+                    } else {
+                        (String::new(), String::new(), None)
+                    };
+                    let title = arg_str(args, &["title"]).unwrap_or_else(|| old_title.clone());
+                    anyhow::ensure!(!title.trim().is_empty(), "missing title");
+                    let diff = tools::fs::unified_diff(&format!("# {old_title}\n\n{old_body}\n"), &format!("# {title}\n\n{body}\n"), "note");
+                    let req = ApprovalRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        chat_id: ctx.chat_id,
+                        tool: name.into(),
+                        title: if id.is_some() { "Let the model edit this note?".into() } else { "Let the model save a note?".into() },
+                        path: None,
+                        diff: Some(diff),
+                        command: None,
+                        details: title.clone(),
+                    };
+                    if !self.ask(ctx, req).await {
+                        return Ok(("denied".into(), "the user declined this note change".into()));
+                    }
+                    match id {
+                        Some(id) => {
+                            self.store.update_note(id, &title, &body)?;
+                            Ok(("approved".into(), format!("note {id} updated")))
+                        }
+                        None => {
+                            let id = self.store.create_note(&title, &body, "model")?;
+                            Ok(("approved".into(), format!("saved as note {id}")))
+                        }
+                    }
+                }
+                other => anyhow::bail!("unknown tool {other}"),
+            }
+        }
+        .await;
+        match res {
+            Ok((decision, out)) => {
+                let ok = decision != "denied";
+                (ok, decision, out)
+            }
+            Err(e) => (false, "refused".into(), format!("error: {e:#}")),
+        }
+    }
+}
+
+/// Paths as the UI shows them (home as ~).
+pub fn display_path(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
