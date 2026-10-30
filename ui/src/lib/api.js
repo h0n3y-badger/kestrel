@@ -1,0 +1,53 @@
+// Thin wrappers over the Tauri commands in src-tauri/src/main.rs.
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+export { listen };
+
+export const api = {
+  settings: () => invoke('get_settings'),
+  saveSettings: (settings) => invoke('save_settings', { settings }),
+  defaultDenylist: () => invoke('default_denylist'),
+
+  models: () => invoke('list_models'),
+  modelInfo: (name) => invoke('model_info', { name }),
+  saveModelSettings: (name, settings) => invoke('save_model_settings', { name, settings }),
+  estimateVram: (name, settings) => invoke('estimate_vram', { name, settings }),
+  loadModel: (name) => invoke('load_model', { name }),
+  unloadModel: (name) => invoke('unload_model', { name }),
+  preloadModel: (name) => invoke('preload_model', { name }),
+  running: () => invoke('running_models'),
+  deletePreview: (name) => invoke('delete_preview', { name }),
+  deleteModel: (name) => invoke('delete_model', { name }),
+
+  presets: () => invoke('list_presets'),
+  savePreset: (id, name, value) => invoke('save_preset', { id, name, value }),
+  deletePreset: (id) => invoke('delete_preset', { id }),
+
+  chats: () => invoke('list_chats'),
+  createChat: (model) => invoke('create_chat', { model }),
+  chat: (id) => invoke('get_chat', { id }),
+  updateChat: (chat) => invoke('update_chat', { chat }),
+  deleteChat: (id) => invoke('delete_chat', { id }),
+  send: (chatId, text) => invoke('send_message', { chatId, text }),
+  rewindAndSend: (chatId, fromMessageId, text) => invoke('rewind_and_send', { chatId, fromMessageId, text }),
+  stop: (chatId) => invoke('stop_reply', { chatId }),
+  resolveApproval: (id, approved) => invoke('resolve_approval', { id, approved }),
+
+  notes: () => invoke('list_notes'),
+  saveNote: (id, title, body) => invoke('save_note', { id, title, body }),
+  deleteNote: (id) => invoke('delete_note', { id }),
+  audit: (limit, filter) => invoke('list_audit', { limit, filter }),
+
+  searchLibrary: (query) => invoke('search_library', { query }),
+  libraryTags: (name) => invoke('library_tags', { name }),
+  searchHf: (query) => invoke('search_hf', { query }),
+  hfQuants: (repo) => invoke('hf_quants', { repo }),
+  startDownload: (name) => invoke('start_download', { name }),
+  pauseDownload: (name) => invoke('pause_download', { name }),
+  forgetDownload: (name) => invoke('forget_download', { name }),
+  downloads: () => invoke('list_downloads'),
+
+  system: () => invoke('system_snapshot'),
+  ollamaStatus: () => invoke('ollama_status'),
+};

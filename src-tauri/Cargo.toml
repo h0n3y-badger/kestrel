@@ -1,0 +1,18 @@
+[package]
+name = "kestrel"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+kestrel-core = { path = "../crates/kestrel-core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tokio-util.workspace = true

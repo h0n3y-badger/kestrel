@@ -200,6 +200,14 @@ impl Engine {
         let mut tracker = ToolCallTracker::default();
         let mut think_det = RepetitionDetector::new(settings.repetition.clone(), true);
 
+        let mut last_reply: Option<i64> = None;
+        let finish = |stats: &mut TurnStats, last_reply: Option<i64>| {
+            stats.wall_ms = started.elapsed().as_millis() as u64;
+            if let Some(id) = last_reply {
+                let _ = self.store.merge_message_meta(id, &json!({"stats": stats}));
+            }
+            sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+        };
         let mut round = 0;
         loop {
             round += 1;
@@ -323,7 +331,7 @@ impl Engine {
             }
             let tc_value = (!calls.is_empty() && stop.is_none()).then(|| serde_json::to_value(&calls).unwrap());
             if !content.is_empty() || !thinking.is_empty() || tc_value.is_some() || stop.is_some() || swallowed.is_some() {
-                self.store.add_message(
+                last_reply = Some(self.store.add_message(
                     chat_id,
                     "assistant",
                     &content,
@@ -331,12 +339,11 @@ impl Engine {
                     tc_value.as_ref(),
                     None,
                     &meta,
-                )?;
+                )?);
             }
             if let Some(r) = stop {
-                stats.wall_ms = started.elapsed().as_millis() as u64;
                 sink.emit(chat_id, TurnEvent::Stopped { message: r.message(), reason: r });
-                sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                finish(&mut stats, last_reply);
                 return Ok(stats);
             }
             if calls.is_empty() {
@@ -351,10 +358,9 @@ impl Engine {
                 let verdict = tracker.check(&name, &args, b.tool_calls);
                 if let ToolCallVerdict::Stop(r) = verdict {
                     self.store.audit(Some(chat_id), Some(&chat.model), &name, &args, "refused", false, &r.message())?;
-                    stats.wall_ms = started.elapsed().as_millis() as u64;
-                    self.store.add_message(chat_id, "assistant", "", None, None, None, &json!({"stop": {"reason": r, "message": r.message()}}))?;
+                    let id = self.store.add_message(chat_id, "assistant", "", None, None, None, &json!({"stop": {"reason": r, "message": r.message()}}))?;
                     sink.emit(chat_id, TurnEvent::Stopped { message: r.message(), reason: r });
-                    sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                    finish(&mut stats, Some(id));
                     return Ok(stats);
                 }
                 sink.emit(
@@ -376,15 +382,13 @@ impl Engine {
                 sink.emit(chat_id, TurnEvent::ToolResult { call_id, name: name.clone(), ok, decision: decision.clone(), output: short(&output, 4000) });
                 self.store.add_message(chat_id, "tool", &output, None, None, Some(&name), &json!({"decision": decision, "ok": ok, "args": args}))?;
                 if cancel.is_cancelled() {
-                    stats.wall_ms = started.elapsed().as_millis() as u64;
                     sink.emit(chat_id, TurnEvent::Stopped { message: StopReason::User.message(), reason: StopReason::User });
-                    sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+                    finish(&mut stats, last_reply);
                     return Ok(stats);
                 }
             }
         }
-        stats.wall_ms = started.elapsed().as_millis() as u64;
-        sink.emit(chat_id, TurnEvent::Done { stats: stats.clone() });
+        finish(&mut stats, last_reply);
         Ok(stats)
     }
 

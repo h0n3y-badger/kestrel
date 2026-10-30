@@ -1,0 +1,148 @@
+<script>
+  import { onMount } from 'svelte';
+  import { api } from '../lib/api.js';
+  import { app, refreshSettings, refreshModels, toast } from '../lib/state.svelte.js';
+
+  let s = $state(null);
+  let saved = $state('');
+  let denyText = $state('');
+  let newDir = $state('');
+  let dirty = $derived(s && (JSON.stringify(s) !== saved || denyText !== s.policy.read_deny.join('\n')));
+  let embedModels = $derived(app.models.filter((m) => /embed|bge|nomic|minilm|e5/i.test(m.name)));
+
+  async function load() {
+    s = await api.settings();
+    saved = JSON.stringify(s);
+    denyText = s.policy.read_deny.join('\n');
+  }
+
+  async function save() {
+    s.policy.read_deny = denyText.split('\n').map((l) => l.trim()).filter(Boolean);
+    try {
+      await api.saveSettings($state.snapshot(s));
+      saved = JSON.stringify(s);
+      await refreshSettings();
+      refreshModels();
+      toast('Settings saved.');
+    } catch (e) {
+      toast(String(e));
+    }
+  }
+
+  async function resetDeny() {
+    denyText = (await api.defaultDenylist()).join('\n');
+  }
+
+  function addDir() {
+    const d = newDir.trim();
+    if (d && !s.policy.write_allow.includes(d)) s.policy.write_allow = [...s.policy.write_allow, d];
+    newDir = '';
+  }
+
+  onMount(load);
+</script>
+
+{#if s}
+  <div class="settings scroll">
+    <div class="inner col">
+      <div class="row"><h2 class="grow">Settings</h2><button class="primary" onclick={save} disabled={!dirty}>Save</button></div>
+
+      <div class="card pad col">
+        <div class="section-title">Ollama</div>
+        <div class="grid2">
+          <label>Server <input bind:value={s.ollama_host} /></label>
+          <label>Keep models loaded for <input bind:value={s.keep_alive} placeholder="30m, 2h, -1 = forever" /></label>
+          <label>VRAM to keep free (MiB) <input type="number" min="0" step="128" bind:value={s.vram_headroom_mib} /></label>
+          <div class="faint small">Ollama {app.ollamaVersion || '(not reachable)'} · the headroom covers the desktop and llama.cpp's 1 GiB fit margin in the VRAM estimates.</div>
+        </div>
+      </div>
+
+      <div class="card pad col">
+        <div class="section-title">Model tools (offered only to models with tool support)</div>
+        <div class="row wrap">
+          <label class="chk"><input type="checkbox" bind:checked={s.tools_memory} /> Search notes (memory)</label>
+          <label class="chk"><input type="checkbox" bind:checked={s.tools_notes_write} /> Create/edit notes (asks each time)</label>
+          <label class="chk"><input type="checkbox" bind:checked={s.tools_fs_read} /> Read files</label>
+          <label class="chk"><input type="checkbox" bind:checked={s.tools_fs_write} /> Write files (asks each time, allowlist only)</label>
+          <label class="chk"><input type="checkbox" bind:checked={s.shell.enabled} /> Shell commands (asks each time, sandboxed)</label>
+        </div>
+
+        <div class="sub col">
+          <b>Write allowlist</b>
+          <span class="faint small">Files can only be written inside these directories, and each write needs your approval after seeing the diff.</span>
+          {#each s.policy.write_allow as d, i}
+            <div class="row"><code class="grow">{d}</code><button class="ghost small" onclick={() => (s.policy.write_allow = s.policy.write_allow.filter((_, j) => j !== i))}>Remove</button></div>
+          {:else}
+            <span class="tag warn">empty: every write is refused</span>
+          {/each}
+          <div class="row"><input class="grow" placeholder="~/Projects/scratch" bind:value={newDir} onkeydown={(e) => e.key === 'Enter' && addDir()} /><button onclick={addDir}>Add</button></div>
+        </div>
+
+        <div class="sub col">
+          <div class="row"><b class="grow">Read denylist</b><button class="ghost small" onclick={resetDeny}>Reset to defaults</button></div>
+          <span class="faint small">One path or glob per line; ~ is your home. A plain path also covers everything inside it. Denied paths are hidden from listings and searches, can't be read or written, and are masked inside the shell sandbox.</span>
+          <textarea rows="12" class="mono" bind:value={denyText}></textarea>
+        </div>
+
+        <div class="sub col">
+          <b>Shell sandbox</b>
+          <span class="faint small">bubblewrap: read-only filesystem, no network, private /tmp, /run hidden, no privilege escalation (doas/sudo are refused).</span>
+          <div class="grid3">
+            <label>Working directory <input bind:value={s.shell.cwd} /></label>
+            <label>Time limit (s) <input type="number" min="1" bind:value={s.shell.timeout_secs} /></label>
+            <label>Output cap (bytes) <input type="number" min="1024" step="1024" bind:value={s.shell.max_output_bytes} /></label>
+            <label>Private /tmp (MB) <input type="number" min="1" bind:value={s.shell.tmp_size_mb} /></label>
+            <label>Memory limit (MB) <input type="number" min="64" bind:value={s.shell.max_memory_mb} /></label>
+            <label>Extra processes <input type="number" min="8" bind:value={s.shell.max_extra_processes} /></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card pad col">
+        <div class="section-title">Runaway safeguards</div>
+        <div class="grid3">
+          <label>Thinking budget (tokens, 0 = none) <input type="number" min="0" step="256" bind:value={s.budgets.thinking_tokens} /></label>
+          <label>Reply budget (tokens, 0 = none) <input type="number" min="0" step="256" bind:value={s.budgets.total_tokens} /></label>
+          <label>Tool calls per reply <input type="number" min="0" bind:value={s.budgets.tool_calls} /></label>
+          <label>Time limit per reply (s) <input type="number" min="5" bind:value={s.budgets.wall_seconds} /></label>
+        </div>
+        <label class="chk"><input type="checkbox" bind:checked={s.repetition.enabled} /> Stop on repetition (loops, repeated sentences, restating the same opening)</label>
+        <div class="grid3">
+          <label>Loop: min repeats <input type="number" min="2" bind:value={s.repetition.min_loop_repeats} /></label>
+          <label>Loop: min length (words) <input type="number" min="8" bind:value={s.repetition.min_loop_units} /></label>
+          <label>Same sentence (thinking) <input type="number" min="2" bind:value={s.repetition.max_same_sentence} /></label>
+          <label>Same sentence (answer) <input type="number" min="2" bind:value={s.repetition.max_same_sentence_answer} /></label>
+          <label>Same opening (thinking) <input type="number" min="2" bind:value={s.repetition.max_same_opening_thinking} /></label>
+          <label>Same opening (answer) <input type="number" min="2" bind:value={s.repetition.max_same_opening_answer} /></label>
+        </div>
+      </div>
+
+      <div class="card pad col">
+        <div class="section-title">Memory and display</div>
+        <label>Embedding model for memory search (optional; full-text search always runs)
+          <select bind:value={s.embedding_model}>
+            <option value="">none (full-text only)</option>
+            {#each embedModels as m}<option value={m.name}>{m.name}</option>{/each}
+            {#if s.embedding_model && !embedModels.some((m) => m.name === s.embedding_model)}<option value={s.embedding_model}>{s.embedding_model}</option>{/if}
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" bind:checked={s.hide_thinking} /> Collapse thinking panels by default</label>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .settings { height: 100%; }
+  .inner { max-width: 960px; margin: 0 auto; padding: 18px 22px 50px; gap: 14px; }
+  h2 { margin: 0; }
+  .pad { padding: 14px 16px; gap: 10px; }
+  .sub { border-top: 1px solid var(--line); padding-top: 10px; gap: 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 22px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 22px; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  label.chk { flex-direction: row; align-items: center; gap: 7px; }
+  .wrap { flex-wrap: wrap; gap: 6px 22px; }
+  textarea { width: 100%; }
+  code { padding: 4px 8px; background: var(--bg); border-radius: 5px; }
+</style>

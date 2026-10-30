@@ -324,6 +324,20 @@ impl Store {
         })
     }
 
+    /// Merge keys into a message's meta object.
+    pub fn merge_message_meta(&self, id: i64, patch: &Value) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        let cur: String = c.query_row("SELECT meta FROM messages WHERE id=?1", [id], |r| r.get(0))?;
+        let mut meta: Value = serde_json::from_str(&cur).unwrap_or_else(|_| serde_json::json!({}));
+        if let (Some(m), Some(p)) = (meta.as_object_mut(), patch.as_object()) {
+            for (k, v) in p {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        c.execute("UPDATE messages SET meta=?2 WHERE id=?1", params![id, serde_json::to_string(&meta)?])?;
+        Ok(())
+    }
+
     /// Remove a message and everything after it (edit / regenerate).
     pub fn truncate_chat_from(&self, chat_id: i64, message_id: i64) -> Result<()> {
         self.with(|c| c.execute("DELETE FROM messages WHERE chat_id=?1 AND id>=?2", params![chat_id, message_id]))?;
