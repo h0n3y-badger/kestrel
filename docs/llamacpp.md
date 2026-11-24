@@ -78,16 +78,27 @@ and the copy the Ollama package installs (`/usr/lib/ollama/llama-server`). For
 that copy it starts the server inside `cuda_v13/` so ggml finds the CUDA backend
 (without this it silently ran on the CPU at 10 tok/s instead of 120).
 
-The memory preview is exact only with `llama-fit-params` next to the server.
-Ollama's package doesn't ship it, so Kestrel uses its own estimator then. A
-current llama.cpp build with both tools is in
-`~/clones/llama.cpp/build-kestrel/bin` (CUDA, sm_120); install it for Kestrel
-with:
+The memory preview uses llama.cpp's own placement only with `llama-fit-params`
+next to the server. Ollama's package doesn't ship it, so Kestrel uses its own
+estimator then. Installed (2026-11-23): a current build (af5c5834, CUDA sm_120)
+in `~/.local/opt/llama.cpp-kestrel/bin`, built from `~/clones/llama.cpp`
+(`build-kestrel/`). To update: rebuild there and copy `build-kestrel/bin/.`
+over it again.
 
-```sh
-mkdir -p ~/.local/opt/llama.cpp-kestrel/bin
-cp -a ~/clones/llama.cpp/build-kestrel/bin/. ~/.local/opt/llama.cpp-kestrel/bin/
-```
+Dry run vs. a real load (NVML per process, which also counts the CUDA context):
+
+| Model, context | Dry run | Predicted VRAM | Measured |
+|---|---|---|---|
+| qwen3:8b, Auto → 40k | 0.9 s | 11.29 GB | 11.33 GB (+0.3%) |
+| qwen3:8b, 16k | 0.7 s | 7.65 GB | 7.68 GB (+0.4%) |
+| gpt-oss:20b, Auto | 1.2 s | 13.92 GB at 33k | 14.19 GB at 46k |
+
+On gpt-oss the dry run projects ~325 MiB more than the server's own fit step,
+so it previews a smaller Auto context than the load then picks (33k vs 46k);
+it is never optimistic. The preview says "at least" for that reason. When
+another model is loaded and would be unloaded first, the dry run would see
+too little free VRAM, so Kestrel uses its estimate with that model's memory
+counted as free, and says so.
 
 ## Measured (RTX 5070 Ti 16 GB)
 
@@ -98,6 +109,18 @@ cp -a ~/clones/llama.cpp/build-kestrel/bin/. ~/.local/opt/llama.cpp-kestrel/bin/
 | qwen3:8b first token, follow-up (cached prompt) | 39 ms | 39 ms |
 | qwen3:8b load | — | 1.1 s |
 | gpt-oss:20b, tool round trip (2 rounds) | — | 0.75 s, 151 tok/s |
+
+n-gram speculative decoding (`ngram-mod`, llama.cpp defaults), qwen3:8b,
+greedy, 1.1k-token code answers:
+
+| Task | Off | On | Drafts accepted |
+|---|---|---|---|
+| Add one line at the top, keep the rest | 133 tok/s | 1515 tok/s (11.4×) | 1011 / 1024 |
+| Rename a function everywhere (a change every ~25 tokens) | 134 tok/s | 132 tok/s | 0 |
+
+A shorter match (`--spec-ngram-mod-n-match 8 --spec-ngram-mod-n-min 2
+--spec-ngram-mod-n-max 16`, via the model's extra arguments) gets 1.33× on the
+rename but only 4.3× on the copy, so the defaults stay.
 
 ## Tests
 

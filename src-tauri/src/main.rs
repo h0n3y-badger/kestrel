@@ -483,21 +483,37 @@ async fn memory_plan(st: State<'_, AppState>, name: String, settings: ModelSetti
         ms.vram_correction = st.engine.model_settings(&name).ok().and_then(|x| x.vram_correction);
     }
     let loaded = st.engine.llama.mgr.get(&name).is_some();
-    backend::memory_plan(PlanInputs {
+    // Loading this model unloads the least recently used chat model(s) first
+    // when the limit is reached; their memory counts as free for this plan.
+    let others: Vec<Loaded> = loaded_llama(&st).into_iter().filter(|l| l.name != name).collect();
+    let evicted: Vec<&Loaded> = if loaded || others.len() < s.max_loaded_models.max(1) {
+        vec![]
+    } else {
+        let mut o: Vec<&Loaded> = others.iter().collect();
+        o.sort_by_key(|l| std::cmp::Reverse(l.idle_secs));
+        o.into_iter().take(others.len() + 1 - s.max_loaded_models.max(1)).collect()
+    };
+    let (evicted_vram, evicted_ram) = evicted.iter().fold((0, 0), |a, l| (a.0 + l.vram, a.1 + l.ram));
+    let mut plan = backend::memory_plan(PlanInputs {
         settings: &s,
         model_settings: &ms,
         model: &m,
         geometry: &h.geometry,
-        vram_free,
+        vram_free: vram_free + evicted_vram,
         gpu_total,
         gpu_name,
-        ram_free,
-        // The dry run measures free VRAM itself, which this model's own
-        // allocation would distort while it is loaded.
-        use_fit_tool: !loaded,
+        ram_free: ram_free + evicted_ram,
+        // The dry run measures free VRAM itself, which a loaded model (this
+        // one, or one that will be unloaded first) would distort.
+        use_fit_tool: !loaded && evicted.is_empty(),
     })
     .await
-    .map_err(err)
+    .map_err(err)?;
+    if !evicted.is_empty() {
+        let names: Vec<&str> = evicted.iter().map(|l| l.name.as_str()).collect();
+        plan.warnings.push(format!("Loading unloads {} first; its memory is counted as free here.", names.join(", ")));
+    }
+    Ok(plan)
 }
 
 async fn memory_plan_ollama(st: &AppState, name: &str, settings: &ModelSettings) -> CmdResult<MemoryPlan> {

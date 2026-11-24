@@ -212,7 +212,8 @@ pub async fn memory_plan(p: PlanInputs<'_>) -> Result<MemoryPlan> {
             Ok(f) => {
                 plan.source = "llama-fit-params".into();
                 plan.ctx = f.ctx;
-                plan.gpu_layers = f.n_gpu_layers.clamp(0, plan.layers_total as i64);
+                // llama-fit-params prints -1 for "all layers".
+                plan.gpu_layers = if f.n_gpu_layers < 0 { plan.layers_total as i64 } else { f.n_gpu_layers.min(plan.layers_total as i64) };
                 plan.expert_layers_on_cpu = f.expert_layers_on_cpu as u64;
                 for d in &f.gpus {
                     plan.vram.weights += d.model;
@@ -282,7 +283,13 @@ pub async fn memory_plan(p: PlanInputs<'_>) -> Result<MemoryPlan> {
         ),
     };
     if plan.ctx_auto && g.ctx_train > 0 && plan.ctx < g.ctx_train {
-        plan.warnings.push(format!("Auto context: {} of the model's {} tokens fit; more would spill to RAM.", plan.ctx, g.ctx_train));
+        // The dry run is slightly conservative on some models (gpt-oss: 33k
+        // previewed, 46k chosen at load); the server never picks less.
+        let at_least = if plan.source == "llama-fit-params" { "at least " } else { "about " };
+        plan.warnings.push(format!(
+            "Auto context: {at_least}{} of the model's {} tokens fit on the GPU; llama.cpp settles the exact size at load.",
+            plan.ctx, g.ctx_train
+        ));
     }
     if !plan.gpu_layers_auto && plan.verdict == "too_big" {
         plan.warnings.push("GPU layers is set by hand, so llama.cpp won't rebalance; set it back to Auto.".into());

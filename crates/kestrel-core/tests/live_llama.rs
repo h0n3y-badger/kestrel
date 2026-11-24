@@ -162,6 +162,103 @@ async fn llama_server_reports_placement() {
     engine.llama.mgr.unload_all().await;
 }
 
+/// llama-fit-params (when installed next to the server) predicts what a real
+/// load then uses: compare the dry run's VRAM with NVML's per-process number.
+#[tokio::test]
+async fn fit_dry_run_matches_real_load() {
+    let _g = ONE_AT_A_TIME.lock().await;
+    if !available() {
+        return;
+    }
+    let s = settings();
+    let bin = backend::server_binary(&s).unwrap();
+    let Some(tool) = kestrel_core::llamacpp::find_fit_tool(&bin) else {
+        eprintln!("SKIPPED: no llama-fit-params next to {}", bin.display());
+        return;
+    };
+    eprintln!("server {} ({})", bin.display(), kestrel_core::llamacpp::server_version(&bin).await.unwrap_or_default());
+    let mon = kestrel_core::sysmon::SysMon::new();
+    for (id, ctx) in [(MODEL, None), (MODEL, Some(16384)), ("ollama/gpt-oss:20b", None)] {
+        let Ok(m) = backend::find_model(&s, id) else { continue };
+        let ms = ModelSettings { num_ctx: ctx, ..Default::default() };
+        let spec = backend::load_spec(&s, &ms, &m);
+        let plan = kestrel_core::llamacpp::fit_plan(&tool, &spec).await.unwrap();
+        let mgr = kestrel_core::llamacpp::Manager::new();
+        let server = mgr.ensure(&bin, id, &spec, 1).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let (gpu, rss) = mon.process_usage(server.pid.unwrap());
+        let predicted: u64 = plan.gpus.iter().map(|d| d.total()).sum();
+        let gpu = gpu.unwrap_or(0);
+        let err = (gpu as f64 - predicted as f64) / predicted as f64 * 100.0;
+        eprintln!(
+            "{id} ctx {:?}: dry run {} ms → ctx {} ngl {} overrides {} | predicted GPU {:.2} GB, host {:.2} GB | measured GPU {:.2} GB ({err:+.1}%), RSS {:.2} GB | offloaded {:?}",
+            ctx,
+            plan.elapsed_ms,
+            plan.ctx,
+            plan.n_gpu_layers,
+            plan.overrides.len(),
+            predicted as f64 / 1e9,
+            plan.host.total() as f64 / 1e9,
+            gpu as f64 / 1e9,
+            rss as f64 / 1e9,
+            *server.offloaded.lock().unwrap()
+        );
+        let real_ctx = *server.ctx.lock().unwrap();
+        if real_ctx != plan.ctx {
+            for l in server.log_tail(0).iter().filter(|l| l.contains("fit") || l.contains("projected") || l.contains("context size")) {
+                eprintln!("  SERVER {l}");
+            }
+        }
+        // The dry run is exact or conservative: the real load never gets less context.
+        assert!(real_ctx >= plan.ctx, "real load got less context ({real_ctx}) than previewed ({})", plan.ctx);
+        // NVML includes the CUDA context (~0.3-0.5 GB) that llama.cpp doesn't count.
+        // Within 5% of what NVML measures (which also counts the CUDA context).
+        assert!((gpu as f64 - predicted as f64).abs() < predicted as f64 * 0.05, "prediction off: {predicted} vs {gpu}");
+        let pid = server.pid.unwrap();
+        drop(server);
+        mgr.unload_all().await;
+        // The driver frees a dead process's memory a moment after it exits.
+        for _ in 0..50 {
+            if mon.process_usage(pid).0.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// n-gram speculative decoding drafts from the prompt when the answer copies it
+/// (a code edit), and its acceptance shows up in the stats.
+#[tokio::test]
+async fn llama_ngram_speculation_on_code_edit() {
+    let _g = ONE_AT_A_TIME.lock().await;
+    if !available() {
+        return;
+    }
+    let code: String = (0..40).map(|i| format!("def handler_{i}(request):\n    value = request.get('field_{i}')\n    return process(value, {i})\n\n")).collect();
+    let prompt = if std::env::var("KESTREL_SPEC_TASK").as_deref() == Ok("rename") {
+        format!("Rename the function `process` to `handle_value` everywhere in this code. Output the complete code only.\n\n```python\n{code}```")
+    } else {
+        format!("Add the line `# reviewed` at the very top of this code and change nothing else. Output the complete code only.\n\n```python\n{code}```")
+    };
+    let mut speeds = Vec::new();
+    for spec in [false, true] {
+        let (engine, store, chat) = setup(Sampling { think: Some(json!(false)), temperature: Some(0.0), ..Default::default() }, no_tools);
+        let ms = ModelSettings { num_ctx: Some(8192), spec_ngram: Some(spec), extra_args: std::env::var("KESTREL_SPEC_ARGS").ok().filter(|_| spec), sampling: Sampling { think: Some(json!(false)), temperature: Some(0.0), ..Default::default() }, ..Default::default() };
+        store.set_model_settings(MODEL, &serde_json::to_value(ms).unwrap()).unwrap();
+        let stats = engine.run_turn(chat, Some(&prompt), &Recorder::default(), &No, CancellationToken::new()).await.unwrap();
+        eprintln!("spec_ngram={spec}: {:.0} tok/s, {} tokens, drafts {} accepted {}", stats.eval_tokens_per_s, stats.answer_tokens, stats.draft_tokens, stats.draft_accepted);
+        speeds.push(stats.eval_tokens_per_s);
+        if spec {
+            if std::env::var("KESTREL_SPEC_TASK").is_err() {
+                assert!(stats.draft_tokens > 0 && stats.draft_accepted > 0, "{stats:?}");
+            }
+        }
+        engine.llama.mgr.unload_all().await;
+    }
+    eprintln!("speed-up {:.2}x", speeds[1] / speeds[0]);
+}
+
 /// The same forced loop as the Ollama live test, now through llama-server.
 #[tokio::test]
 async fn llama_forced_repetition_loop_is_stopped() {
