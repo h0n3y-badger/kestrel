@@ -16,16 +16,20 @@
       case 'read_note': return `note ${a.id}`;
       case 'run_shell': return a.command ?? '';
       case 'create_note': case 'update_note': return a.title ?? `note ${a.id}`;
-      default: return a.path ?? '';
+      case 'web_search': return `“${a.query ?? ''}”`;
+      case 'web_fetch': case 'fetch_url': return (a.url ?? '') + (a.query ? `  — “${a.query}”` : '');
+      default:
+        if (item.name?.includes('__')) return item.name.split('__')[0] + ': ' + JSON.stringify(a).slice(0, 120);
+        return a.path ?? '';
     }
   });
-  const icon = { search_memory: '🔎', read_note: '📒', create_note: '📝', update_note: '📝', run_shell: '⌘', write_file: '✎', read_file: '📄', list_dir: '📁', search_files: '🔍' };
+  const icon = { search_memory: '🔎', read_note: '📒', create_note: '📝', update_note: '📝', run_shell: '⌘', write_file: '✎', read_file: '📄', list_dir: '📁', search_files: '🔍', web_search: '🌐', web_fetch: '📰', fetch_url: '📰' };
 </script>
 
 <div class="tool card" class:memory={isMemory}>
   <button class="head row" onclick={() => (open = !open)}>
     <span class="ic">{icon[item.name] ?? '⚙'}</span>
-    <span class="name">{isMemory ? 'memory lookup' : item.name}</span>
+    <span class="name">{isMemory ? 'memory lookup' : item.name?.includes('__') ? item.name.split('__').slice(1).join('__') : item.name}</span>
     <span class="sum mono grow">{summary}</span>
     <span class="tag {cls}">{status}</span>
   </button>

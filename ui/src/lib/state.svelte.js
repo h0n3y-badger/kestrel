@@ -3,6 +3,7 @@ import { api, listen } from './api.js';
 
 export const app = $state({
   view: 'chat',
+  settingsTab: 'general',
   settings: null,
   models: [],
   modelsError: '',

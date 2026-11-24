@@ -183,6 +183,14 @@ pub struct AppSettings {
     pub tools_fs_write: bool,
     pub tools_memory: bool,
     pub tools_notes_write: bool,
+    /// Web search and page reading (kestrel-search, in-process).
+    pub tools_web: bool,
+    pub web: kestrel_search::Config,
+    /// When `web_fetch` asks first: "unlisted" (URLs that weren't in a search
+    /// result or a message from you), "always" or "never".
+    pub web_fetch_approval: String,
+    /// External MCP servers whose tools are offered to the model.
+    pub mcp_servers: Vec<crate::mcp::McpServerConfig>,
     /// Ollama embedding model for memory search ("" = FTS only).
     pub embedding_model: String,
     pub keep_alive: String,
@@ -215,6 +223,10 @@ impl Default for AppSettings {
             tools_fs_write: true,
             tools_memory: true,
             tools_notes_write: true,
+            tools_web: true,
+            web: kestrel_search::Config::default(),
+            web_fetch_approval: "unlisted".into(),
+            mcp_servers: Vec::new(),
             embedding_model: String::new(),
             keep_alive: "30m".into(),
             hide_thinking: false,

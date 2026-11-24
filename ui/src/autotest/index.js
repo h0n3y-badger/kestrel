@@ -2,6 +2,7 @@
 // against the real backend and Ollama, with its window hidden, writes each step to
 // the report file and exits (0 = all checks passed). Run via tools/autotest.sh.
 import { invoke } from '@tauri-apps/api/core';
+import { emit } from '@tauri-apps/api/event';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -87,6 +88,71 @@ async function answerApproval(approve) {
 }
 
 const scenarios = {
+  // Web search settings, proxy test, MCP servers tab (bundled kestrel-search over
+  // stdio), the captcha pop-up, and one real web_search + web_fetch by the model.
+  async web() {
+    await tab('Settings');
+    click('Web search');
+    await until('web tab', () => $$('label').some((l) => l.textContent.includes('DuckDuckGo Lite')));
+    const on = $$('label.chk').filter((l) => /DuckDuckGo|Bing|Wikipedia/.test(l.textContent)).map((l) => l.querySelector('input').checked);
+    await check('default engines ticked', on.length === 3 && on.every(Boolean), JSON.stringify(on));
+    const sel = $$('select').find((x) => [...x.options].some((o) => o.textContent.startsWith('Tor (tor daemon')));
+    fill(sel, 'socks5h://127.0.0.1:9050');
+    await sleep(200);
+    click('Test');
+    const res = await until('proxy test result', () => $$('span.small').find((x) => /^[✓✗]/.test(x.textContent))?.textContent, 40000);
+    await check('proxy test reports a result', /^✓ .*HTTP \d+ in \d+ ms/.test(res) || /^✗/.test(res), res);
+    fill(sel, '');
+    await sleep(200);
+
+    click('MCP servers');
+    await sleep(300);
+    const add = $$('select').find((x) => [...x.options].some((o) => o.textContent === 'Add server…'));
+    fill(add, String([...add.options].findIndex((o) => o.textContent.startsWith('kestrel-search')) - 1));
+    await until('server card', () => $$('input.name').some((i) => i.value === 'kestrel-search'));
+    click('Test');
+    const ok = await until('MCP test', () => $$('span.small').find((x) => x.textContent.includes('answered with'))?.textContent || $('pre.err')?.textContent, 30000);
+    await check('bundled MCP server answers over stdio', /answered with 2 tools/.test(ok), ok);
+    click('Save');
+    await sleep(500);
+    click('Connect saved servers');
+    const tagText = await until('connected tag', () => $$('.tag').find((t) => t.textContent.startsWith('connected'))?.textContent, 30000);
+    await check('saved server connects', /2 tools/.test(tagText), tagText);
+    const saved = await invoke('get_settings');
+    await check('server saved in settings', saved.mcp_servers[0]?.name === 'kestrel-search' && saved.mcp_servers[0].args[0] === 'mcp', JSON.stringify(saved.mcp_servers[0]).slice(0, 200));
+    // Turn it off again so the chat below uses the built-in tools only.
+    await setSettings((s) => ({ mcp_servers: s.mcp_servers.map((m) => ({ ...m, enabled: false })) }));
+
+    // Captcha pop-up (event as the engine would send it).
+    await tab('Chat');
+    await emit('turn', { chat_id: -1, event: { type: 'web_blocked', engines: ['ddg'], message: 'ddg showed a captcha or rate limit. Kestrel skips it for 10 minutes and uses the other engines.' } });
+    const modal = await until('captcha dialog', () => $$('.modal').find((m) => m.textContent.includes('captcha')), 5000);
+    const buttons = [...modal.querySelectorAll('footer button')].map((b) => b.textContent.trim());
+    await check('captcha dialog offers retry / turn off / proxy', ['Retry now', 'Turn it off', 'Set a proxy…'].every((b) => buttons.includes(b)), buttons.join(', '));
+    click('Set a proxy…');
+    await until('settings web tab', () => $$('label').some((l) => l.textContent.includes('DuckDuckGo Lite')), 5000);
+    await check('"Set a proxy" opens Settings → Web search', !$$('.modal').some((m) => m.textContent.includes('captcha')));
+
+    // The model uses the built-in tools.
+    await newChat();
+    await send('Use the web_search tool to find the official website of the Tokio async runtime for Rust. Just list the top 3 result URLs.', 300000);
+    await send('Now call web_fetch on the tokio.rs URL from those results, with query "what is tokio". Answer in one sentence and include the URL.', 300000);
+    const cards = $$('.tool').map((t) => t.textContent);
+    await check('model called web_search', cards.some((c) => c.includes('web_search') && c.includes('done')), cards.join(' | ').slice(0, 300));
+    const fetchCard = cards.find((c) => c.includes('web_fetch'));
+    await check('web_fetch of a search result ran without asking', !!fetchCard && fetchCard.includes('done'), (fetchCard ?? 'no web_fetch call').slice(0, 200));
+    const last = $$('.msg.answer').at(-1);
+    const cited = (last?.textContent ?? '') + ' ' + [...(last?.querySelectorAll('a') ?? [])].map((a) => a.getAttribute('href')).join(' ');
+    await check('answer cites tokio.rs (text or link)', cited.includes('tokio.rs'), cited.slice(0, 240));
+    // A URL the model made up needs approval.
+    // (A URL pasted in the user's message counts as user-provided, so the model
+    // has to build this one itself.)
+    const p = send('Now call web_fetch on the site example dot org, path "/", with the query string parameter q set to the word kestrel. Tell me the page title.', 300000);
+    const shown = await answerApproval(false).catch((e) => ({ title: String(e) }));
+    await p;
+    await check('unlisted URL asks first', shown.title === 'Let the model open this web page?', JSON.stringify(shown).slice(0, 200));
+  },
+
   async models() {
     await tab('Models');
     const item = await until('model in list', () => $$('.item').find((b) => b.querySelector('.n')?.textContent === MODEL));

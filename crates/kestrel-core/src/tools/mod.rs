@@ -92,6 +92,11 @@ pub fn definitions(s: &AppSettings) -> Vec<Value> {
             &["path", "content"],
         ));
     }
+    if s.tools_web {
+        for d in kestrel_search::mcp::tool_defs() {
+            t.push(json!({"type": "function", "function": {"name": d["name"], "description": d["description"], "parameters": d["inputSchema"]}}));
+        }
+    }
     if s.shell.enabled {
         t.push(func(
             "run_shell",

@@ -1094,6 +1094,66 @@ async fn ollama_status(st: State<'_, AppState>) -> CmdResult<String> {
     st.ollama().version().await.map_err(err)
 }
 
+// ---- web search and MCP servers ----
+
+#[tauri::command]
+async fn web_status(st: State<'_, AppState>) -> CmdResult<Value> {
+    let s = st.settings();
+    let search = st.engine.web.get(&s.web).map_err(err)?;
+    Ok(json!({"benched": search.benched(), "engines": kestrel_search::engines::names()}))
+}
+
+#[tauri::command]
+async fn web_unbench(st: State<'_, AppState>, engine: Option<String>) -> CmdResult<()> {
+    let s = st.settings();
+    st.engine.web.get(&s.web).map_err(err)?.unbench(engine.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_test_proxy(proxy: String) -> CmdResult<Value> {
+    let (status, ms) = kestrel_search::net::test_proxy(proxy.trim()).await.map_err(err)?;
+    Ok(json!({"status": status, "ms": ms}))
+}
+
+/// Where the standalone kestrel-search binary is, for using it from other apps.
+#[tauri::command]
+fn web_mcp_binary() -> Option<String> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cands.push(dir.join("kestrel-search"));
+    }
+    if let Some(h) = dirs::home_dir() {
+        cands.push(h.join(".local/bin/kestrel-search"));
+    }
+    cands.push("/usr/bin/kestrel-search".into());
+    cands.into_iter().find(|p| p.is_file()).map(|p| p.display().to_string())
+}
+
+#[tauri::command]
+async fn mcp_status(st: State<'_, AppState>, connect: bool) -> CmdResult<Vec<kestrel_core::mcp::ServerStatus>> {
+    let s = st.settings();
+    if connect {
+        st.engine.mcp.sync(&s.mcp_servers, &dirs::home_dir().unwrap_or_default()).await;
+    }
+    Ok(st.engine.mcp.status(&s.mcp_servers).await)
+}
+
+/// Connect to a server config (saved or not) once and list its tools.
+#[tauri::command]
+async fn mcp_test(server: kestrel_core::mcp::McpServerConfig) -> CmdResult<Value> {
+    let c = kestrel_core::mcp::Conn::connect(&server, &dirs::home_dir().unwrap_or_default()).await.map_err(err)?;
+    Ok(json!({"server_info": c.server_info, "tools": c.tools, "log": c.log()}))
+}
+
+#[tauri::command]
+async fn mcp_reconnect(st: State<'_, AppState>, name: String) -> CmdResult<()> {
+    st.engine.mcp.reset(&name).await;
+    Ok(())
+}
+
 fn main() {
     let data = match (autotest_name(), std::env::var("KESTREL_DATA_DIR")) {
         (Some(_), Ok(dir)) => std::path::PathBuf::from(dir),
@@ -1149,6 +1209,7 @@ fn main() {
             list_notes, save_note, delete_note, list_audit,
             search_library, library_tags, search_hf, hf_quants,
             start_download, pause_download, forget_download, list_downloads,
+            web_status, web_unbench, web_test_proxy, web_mcp_binary, mcp_status, mcp_test, mcp_reconnect,
             system_snapshot, ollama_status, autotest_scenario, autotest_report, autotest_finish,
         ])
         .run(tauri::generate_context!())

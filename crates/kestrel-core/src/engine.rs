@@ -29,6 +29,8 @@ pub enum TurnEvent {
     ToolCall { call_id: String, name: String, args: Value, needs_approval: bool },
     ToolResult { call_id: String, name: String, ok: bool, decision: String, output: String },
     MemoryLookup { call_id: String, kind: String, query: String, method: String, hits: Value },
+    /// Search engines hit a captcha / bot check or rate limit and are benched.
+    WebBlocked { engines: Vec<String>, message: String },
     Stopped { reason: StopReason, message: String },
     /// Something the user should know that isn't an error (shown inline).
     Notice { message: String },
@@ -83,6 +85,8 @@ pub trait Approver: Send + Sync {
 pub struct Engine {
     pub store: Arc<Store>,
     pub llama: LlamaCpp,
+    pub web: crate::web::WebSlot,
+    pub mcp: Arc<crate::mcp::Hub>,
 }
 
 struct Ctx<'a> {
@@ -93,6 +97,8 @@ struct Ctx<'a> {
     sink: &'a dyn EventSink,
     approver: &'a dyn Approver,
     cancel: &'a CancellationToken,
+    /// URL keys the model may fetch without asking (search results, user messages).
+    seen_urls: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -108,7 +114,7 @@ pub struct Effective {
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) } }
+        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) }, web: Default::default(), mcp: Default::default() }
     }
 
     pub fn is_llama(s: &AppSettings) -> bool {
@@ -223,13 +229,26 @@ impl Engine {
         if !caps.is_empty() && !has("thinking") {
             think = None; // Ollama returns 400 for think on a non-thinking model
         }
-        let tools = has("tools").then(|| tools::definitions(&settings)).filter(|t| !t.is_empty());
+        let mut tools = has("tools").then(|| tools::definitions(&settings));
+        if let Some(t) = tools.as_mut()
+            && settings.mcp_servers.iter().any(|s| s.enabled)
+        {
+            sink.emit(chat_id, TurnEvent::Status { message: "Connecting MCP servers…".into() });
+            self.mcp.sync(&settings.mcp_servers, policy.home()).await;
+            t.extend(self.mcp.definitions().await);
+        }
+        let tools = tools.filter(|t| !t.is_empty());
+        let seen_urls = {
+            let msgs = self.store.messages(chat_id)?;
+            let texts = msgs.iter().filter(|m| m.role == "user" || (m.role == "tool" && m.tool_name.as_deref() == Some("web_search"))).map(|m| m.content.as_str());
+            std::sync::Mutex::new(crate::web::seen_set(texts))
+        };
         let embedder = if Self::is_llama(&settings) {
             Embedder::Llama { backend: &self.llama, settings: &settings }
         } else {
             Embedder::Ollama(&ollama)
         };
-        let ctx = Ctx { chat_id, settings: &settings, policy: &policy, embedder, sink, approver, cancel: &cancel };
+        let ctx = Ctx { chat_id, settings: &settings, policy: &policy, embedder, sink, approver, cancel: &cancel, seen_urls };
 
         // Start the model (llama.cpp) before the clock starts; loading can take a while.
         let backend = if Self::is_llama(&settings) && self.llama.mgr.get(&chat.model).is_none() {
@@ -445,17 +464,15 @@ impl Engine {
                     finish(&mut stats, Some(id));
                     return Ok(stats);
                 }
-                sink.emit(
-                    chat_id,
-                    TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: tools::gate(&name) == Gate::Approve },
-                );
+                let asks = self.needs_approval(&ctx, &name, &args).await;
+                sink.emit(chat_id, TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: asks });
                 let (ok, decision, output) = if matches!(verdict, ToolCallVerdict::Duplicate) {
                     (false, "refused".to_string(), "error: this exact call (same tool, same arguments) was already made in this reply; use its earlier result instead of repeating it".to_string())
                 } else {
                     let wait_start = tokio::time::Instant::now();
                     let r = self.execute(&ctx, &call_id, &name, &args).await;
                     // Time spent waiting for the user doesn't count against the wall clock.
-                    if tools::gate(&name) == Gate::Approve {
+                    if asks {
                         deadline += wait_start.elapsed();
                     }
                     r
@@ -478,6 +495,26 @@ impl Engine {
         tokio::select! {
             ok = ctx.approver.approve(req) => ok,
             _ = ctx.cancel.cancelled() => false,
+        }
+    }
+
+    /// Will this call stop for the user's approval?
+    async fn needs_approval(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> bool {
+        match name {
+            "web_fetch" | "fetch_url" => match ctx.settings.web_fetch_approval.as_str() {
+                "never" => false,
+                "always" => true,
+                _ => {
+                    let url = arg_str(args, &["url", "link"]).unwrap_or_default();
+                    let url = if url.contains("://") { url } else { format!("https://{url}") };
+                    !ctx.seen_urls.lock().unwrap().contains(&crate::web::url_key(&url))
+                }
+            },
+            _ if tools::gate(name) == Gate::Approve => true,
+            _ => match self.mcp.resolve(name).await {
+                Some((c, t)) => crate::mcp::needs_approval(c.config(), &t),
+                None => false,
+            },
         }
     }
 
@@ -616,7 +653,107 @@ impl Engine {
                         }
                     }
                 }
-                other => anyhow::bail!("unknown tool {other}"),
+                "web_search" => {
+                    anyhow::ensure!(ctx.settings.tools_web, "web search is turned off in settings");
+                    let search = self.web.get(&ctx.settings.web)?;
+                    let q = arg_str(args, &["query", "q"]).context("missing query")?;
+                    let mut query = kestrel_search::Query::new(q);
+                    query.page = arg_i64(args, "page").unwrap_or(1).clamp(1, 20) as u32;
+                    query.max_results = arg_i64(args, "max_results").map(|n| n.clamp(1, 30) as usize);
+                    query.engines = args.get("engines").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+                    let r = search.search(&query).await?;
+                    // Freshly blocked engines (not ones already benched) pop up a dialog.
+                    let fresh: Vec<String> = r.engines.iter().filter(|e| e.blocked && e.ms > 0).map(|e| e.engine.clone()).collect();
+                    if !fresh.is_empty() {
+                        let all_failed = r.engines.iter().all(|e| !e.ok);
+                        ctx.sink.emit(
+                            ctx.chat_id,
+                            TurnEvent::WebBlocked {
+                                engines: fresh.clone(),
+                                message: format!(
+                                    "{} showed a captcha or rate limit. Kestrel skips {} for {} minutes{}.",
+                                    fresh.join(", "),
+                                    if fresh.len() > 1 { "them" } else { "it" },
+                                    ctx.settings.web.bench_secs / 60,
+                                    if all_failed { "; no other engine answered" } else { " and uses the other engines" }
+                                ),
+                            },
+                        );
+                    }
+                    {
+                        let mut seen = ctx.seen_urls.lock().unwrap();
+                        for h in &r.results {
+                            seen.insert(crate::web::url_key(&h.url));
+                        }
+                    }
+                    let text = kestrel_search::format_results(&r);
+                    if r.results.is_empty() && r.engines.iter().all(|e| !e.ok) {
+                        anyhow::bail!("{text}");
+                    }
+                    Ok(("auto".into(), text))
+                }
+                "web_fetch" | "fetch_url" => {
+                    anyhow::ensure!(ctx.settings.tools_web, "web access is turned off in settings");
+                    let search = self.web.get(&ctx.settings.web)?;
+                    let url = arg_str(args, &["url", "link"]).context("missing url")?;
+                    let mut decision = "auto";
+                    if self.needs_approval(ctx, name, args).await {
+                        let req = ApprovalRequest {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            chat_id: ctx.chat_id,
+                            tool: name.into(),
+                            title: "Let the model open this web page?".into(),
+                            path: Some(url.clone()),
+                            diff: None,
+                            command: None,
+                            details: "This URL wasn't in a search result or one of your messages. Opening a URL the model wrote can send data to that site (in the address itself).".into(),
+                        };
+                        if !self.ask(ctx, req).await {
+                            return Ok(("denied".into(), "the user declined to open this URL".into()));
+                        }
+                        decision = "approved";
+                    }
+                    let off = arg_i64(args, "offset").unwrap_or(0).max(0) as usize;
+                    let max = arg_i64(args, "max_chars").map(|n| n.max(500) as usize);
+                    let focus = arg_str(args, &["query", "prompt"]);
+                    let p = search.fetch(&url, off, max, arg_bool(args, "links"), focus.as_deref()).await?;
+                    {
+                        let mut seen = ctx.seen_urls.lock().unwrap();
+                        seen.insert(crate::web::url_key(&p.url));
+                        for (_, l) in &p.links {
+                            seen.insert(crate::web::url_key(l));
+                        }
+                    }
+                    Ok((decision.into(), kestrel_search::format_page(&p)))
+                }
+                other => {
+                    let Some((conn, tool)) = self.mcp.resolve(other).await else { anyhow::bail!("unknown tool {other}") };
+                    let mut decision = "auto";
+                    if crate::mcp::needs_approval(conn.config(), &tool) {
+                        let req = ApprovalRequest {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            chat_id: ctx.chat_id,
+                            tool: other.into(),
+                            title: format!("Run {} on MCP server {}?", tool.name, conn.config().name),
+                            path: None,
+                            diff: None,
+                            command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
+                            details: tool.description.chars().take(300).collect(),
+                        };
+                        if !self.ask(ctx, req).await {
+                            return Ok(("denied".into(), "the user declined this tool call".into()));
+                        }
+                        decision = "approved";
+                    }
+                    let (is_err, text) = tokio::select! {
+                        r = conn.call(&tool.name, args) => r?,
+                        _ = ctx.cancel.cancelled() => anyhow::bail!("cancelled"),
+                    };
+                    if is_err {
+                        anyhow::bail!("{text}");
+                    }
+                    Ok((decision.into(), text))
+                }
             }
         }
         .await;

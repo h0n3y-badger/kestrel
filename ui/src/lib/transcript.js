@@ -67,6 +67,9 @@ export function applyEvent(items, ev) {
     case 'stopped':
       items.push({ kind: 'stop', message: ev.message });
       break;
+    case 'web_blocked':
+      items.push({ kind: 'notice', message: ev.message });
+      break;
     case 'notice':
       items.push({ kind: 'notice', message: ev.message });
       break;

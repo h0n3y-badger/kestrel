@@ -51,6 +51,14 @@ export const api = {
   forgetDownload: (name) => invoke('forget_download', { name }),
   downloads: () => invoke('list_downloads'),
 
+  webStatus: () => invoke('web_status'),
+  webUnbench: (engine) => invoke('web_unbench', { engine }),
+  webTestProxy: (proxy) => invoke('web_test_proxy', { proxy }),
+  webMcpBinary: () => invoke('web_mcp_binary'),
+  mcpStatus: (connect) => invoke('mcp_status', { connect }),
+  mcpTest: (server) => invoke('mcp_test', { server }),
+  mcpReconnect: (name) => invoke('mcp_reconnect', { name }),
+
   system: () => invoke('system_snapshot'),
   ollamaStatus: () => invoke('ollama_status'),
   backendStatus: () => invoke('backend_status'),

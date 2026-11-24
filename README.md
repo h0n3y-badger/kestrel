@@ -35,6 +35,14 @@ shell commands approved one by one and run in a bubblewrap sandbox (read-only
 filesystem, no network, time and output limits, never doas/sudo). No "approve
 all". Every call is in a viewable audit log.
 
+**Web search and MCP.** Built-in `web_search` / `web_fetch` from
+`kestrel-search`, a small Rust metasearch engine (DuckDuckGo Lite + Bing +
+Wikipedia, merged; ~12 MB RAM, no SearXNG needed). It refuses local and LAN
+addresses, asks before opening URLs the model made up, pops up when an engine
+shows a captcha, and has proxy presets (Tor, I2P). Settings → MCP servers
+connects any stdio or HTTP MCP server, and `kestrel-search mcp` serves the same
+search to other MCP clients.
+
 **Notes and memory.** Notes you and the model can write (model edits need your
 approval); `search_memory` / `read_note` tools over SQLite FTS5 plus optional
 embeddings, with every lookup shown in the chat.
@@ -85,6 +93,7 @@ outside the allowlist being refused, and a shell that cannot reach the network.
 ## Docs
 
 - [docs/llamacpp.md](docs/llamacpp.md): the llama.cpp backend, memory balancing, what was learned from Jan, measurements.
+- [docs/web-search.md](docs/web-search.md): kestrel-search (why not SearXNG, speed, safety), web_fetch, the captcha dialog, proxies, MCP servers, standalone use.
 - [docs/phase1-report.md](docs/phase1-report.md): which llama.cpp/Ollama settings actually change speed, measured.
 
 ## License

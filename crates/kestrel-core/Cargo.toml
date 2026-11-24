@@ -10,6 +10,7 @@ chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 globset.workspace = true
+kestrel-search = { path = "../kestrel-search" }
 libc.workspace = true
 ignore.workspace = true
 nvml-wrapper.workspace = true

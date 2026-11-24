@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 anyhow.workspace = true
 dirs.workspace = true
 kestrel-core = { path = "../crates/kestrel-core" }
+kestrel-search = { path = "../crates/kestrel-search" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }

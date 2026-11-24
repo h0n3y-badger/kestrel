@@ -2,6 +2,10 @@
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
   import { app, refreshSettings, refreshModels, toast } from '../lib/state.svelte.js';
+  import WebSettings from './WebSettings.svelte';
+  import McpSettings from './McpSettings.svelte';
+
+  const TABS = [['general', 'General'], ['web', 'Web search'], ['mcp', 'MCP servers']];
 
   let s = $state(null);
   let saved = $state('');
@@ -46,6 +50,15 @@
   <div class="settings scroll">
     <div class="inner col">
       <div class="row"><h2 class="grow">Settings</h2><button class="primary" onclick={save} disabled={!dirty}>Save</button></div>
+      <div class="row seg tabs">
+        {#each TABS as [id, label]}<button class:on={(app.settingsTab ?? 'general') === id} onclick={() => (app.settingsTab = id)}>{label}</button>{/each}
+      </div>
+
+      {#if app.settingsTab === 'web'}
+        <WebSettings {s} />
+      {:else if app.settingsTab === 'mcp'}
+        <McpSettings {s} />
+      {:else}
 
       <div class="card pad col">
         <div class="section-title">Backend</div>
@@ -102,6 +115,7 @@
           <label class="chk"><input type="checkbox" bind:checked={s.tools_fs_read} /> Read files</label>
           <label class="chk"><input type="checkbox" bind:checked={s.tools_fs_write} /> Write files (asks each time, allowlist only)</label>
           <label class="chk"><input type="checkbox" bind:checked={s.shell.enabled} /> Shell commands (asks each time, sandboxed)</label>
+          <label class="chk"><input type="checkbox" bind:checked={s.tools_web} /> Web search and page reading (<a href="#web" onclick={(e) => { e.preventDefault(); app.settingsTab = 'web'; }}>settings</a>)</label>
         </div>
 
         <div class="sub col">
@@ -165,6 +179,7 @@
         </label>
         <label class="chk"><input type="checkbox" bind:checked={s.hide_thinking} /> Collapse thinking panels by default</label>
       </div>
+      {/if}
     </div>
   </div>
 {/if}
@@ -185,6 +200,7 @@
   .seg { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: flex-start; }
   .seg button { border: none; border-radius: 0; background: var(--bg); }
   .seg button.on { background: var(--accent); color: #fff; }
+  .tabs { align-self: flex-start; }
   .status { line-height: 1.9; }
   .status code { padding: 1px 5px; }
 </style>

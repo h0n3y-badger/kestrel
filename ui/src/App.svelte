@@ -4,6 +4,7 @@
   import { app, refreshModels, refreshSettings, startPolling } from './lib/state.svelte.js';
   import ResourceStrip from './lib/ResourceStrip.svelte';
   import ApprovalDialog from './lib/ApprovalDialog.svelte';
+  import WebBlockedDialog from './lib/WebBlockedDialog.svelte';
   import Chat from './views/Chat.svelte';
   import Models from './views/Models.svelte';
   import GetModels from './views/GetModels.svelte';
@@ -63,6 +64,7 @@
 
   {#if app.toast}<div class="toast card">{app.toast}</div>{/if}
   <ApprovalDialog bind:queue={approvals} />
+  <WebBlockedDialog />
 </div>
 
 <style>
