@@ -12,7 +12,9 @@ export const api = {
   models: () => invoke('list_models'),
   modelInfo: (name) => invoke('model_info', { name }),
   saveModelSettings: (name, settings) => invoke('save_model_settings', { name, settings }),
-  estimateVram: (name, settings) => invoke('estimate_vram', { name, settings }),
+  memoryPlan: (name, settings) => invoke('memory_plan', { name, settings }),
+  importGguf: (path) => invoke('import_gguf', { path }),
+  serverLog: (name) => invoke('server_log', { name }),
   loadModel: (name) => invoke('load_model', { name }),
   unloadModel: (name) => invoke('unload_model', { name }),
   preloadModel: (name) => invoke('preload_model', { name }),
@@ -32,6 +34,7 @@ export const api = {
   send: (chatId, text) => invoke('send_message', { chatId, text }),
   rewindAndSend: (chatId, fromMessageId, text) => invoke('rewind_and_send', { chatId, fromMessageId, text }),
   stop: (chatId) => invoke('stop_reply', { chatId }),
+  answerNow: (chatId) => invoke('answer_now', { chatId }),
   resolveApproval: (id, approved) => invoke('resolve_approval', { id, approved }),
 
   notes: () => invoke('list_notes'),
@@ -50,4 +53,5 @@ export const api = {
 
   system: () => invoke('system_snapshot'),
   ollamaStatus: () => invoke('ollama_status'),
+  backendStatus: () => invoke('backend_status'),
 };

@@ -1,6 +1,6 @@
 <script>
-  // Live VRAM / RAM meters and the models Ollama has loaded, for the top bar.
-  import { app } from './state.svelte.js';
+  // Live VRAM / RAM meters and the loaded models (measured), for the top bar.
+  import { app, isLlama } from './state.svelte.js';
   import { gb } from './format.js';
 
   let gpu = $derived(app.snapshot?.gpus?.[0]);
@@ -31,11 +31,13 @@
   <div class="loaded row">
     {#if app.ollamaDown}
       <span class="tag bad">Ollama unreachable</span>
+    {:else if isLlama() && app.backend && !app.backend.server}
+      <span class="tag bad" title="Set the llama-server path in Settings">no llama-server</span>
     {:else}
       {#each app.running as m (m.name)}
-        {@const cpu = m.size - m.size_vram}
-        <span class="tag {cpu > 0 ? 'warn' : 'ok'}" title="{m.name}: {gb(m.size_vram)} on GPU{cpu > 0 ? `, ${gb(cpu)} on CPU` : ''}, context {m.context_length}">
-          ● {m.name.split('/').pop()}{cpu > 0 ? ` · ${Math.round((cpu / m.size) * 100)}% CPU` : ''}
+        {@const split = m.offloaded ? m.offloaded[0] < m.offloaded[1] : m.ram > m.vram && m.backend === 'ollama'}
+        <span class="tag {split ? 'warn' : 'ok'}" title="{m.name}: {gb(m.vram)} VRAM, {gb(m.ram)} RAM (measured), context {m.ctx}{m.offloaded ? `, ${m.offloaded[0]}/${m.offloaded[1]} layers on GPU` : ''}">
+          ● {m.name.split('/').pop()} · {gb(m.vram)}{m.ram > 0.5e9 ? ` + ${gb(m.ram)} RAM` : ''}
         </span>
       {:else}
         <span class="faint small">no model loaded</span>

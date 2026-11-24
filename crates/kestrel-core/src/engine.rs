@@ -1,7 +1,9 @@
 //! Runs one assistant reply: streaming, safeguards, tool calls with approvals,
 //! audit logging and persistence.
 
+use crate::backend::{self, Chat, Embedder, LlamaCpp};
 use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, ToolCallVerdict};
+use crate::llamacpp::Manager;
 use crate::ollama::{ChatRequest, Message, Ollama, ShowResponse, ToolCall};
 use crate::sandbox;
 use crate::settings::{AppSettings, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling};
@@ -30,6 +32,8 @@ pub enum TurnEvent {
     Stopped { reason: StopReason, message: String },
     /// Something the user should know that isn't an error (shown inline).
     Notice { message: String },
+    /// Transient progress ("Loading model…"); not stored.
+    Status { message: String },
     Error { message: String },
     Done { stats: TurnStats },
 }
@@ -46,6 +50,13 @@ pub struct TurnStats {
     pub prompt_tokens_per_s: f64,
     pub ttft_ms: u64,
     pub wall_ms: u64,
+    /// Speculative decoding (llama.cpp): draft tokens proposed and accepted.
+    #[serde(default)]
+    pub draft_tokens: u64,
+    #[serde(default)]
+    pub draft_accepted: u64,
+    #[serde(default)]
+    pub backend: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,13 +82,14 @@ pub trait Approver: Send + Sync {
 
 pub struct Engine {
     pub store: Arc<Store>,
+    pub llama: LlamaCpp,
 }
 
 struct Ctx<'a> {
     chat_id: i64,
     settings: &'a AppSettings,
     policy: &'a Policy,
-    ollama: &'a Ollama,
+    embedder: Embedder<'a>,
     sink: &'a dyn EventSink,
     approver: &'a dyn Approver,
     cancel: &'a CancellationToken,
@@ -96,7 +108,31 @@ pub struct Effective {
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) } }
+    }
+
+    pub fn is_llama(s: &AppSettings) -> bool {
+        s.backend != backend::OLLAMA
+    }
+
+    /// Start (or reuse) the backend for `model` with its current settings.
+    async fn chat_backend(&self, s: &AppSettings, model: &str) -> Result<Chat> {
+        if Self::is_llama(s) {
+            let ms = self.model_settings(model)?;
+            Ok(Chat::Llama(self.llama.server(s, model, &ms).await?))
+        } else {
+            Ok(Chat::Ollama(Ollama::new(&s.ollama_host)))
+        }
+    }
+
+    /// What the model supports ("tools", "thinking"); empty = unknown.
+    async fn capabilities(&self, s: &AppSettings, model: &str) -> Vec<String> {
+        if Self::is_llama(s) {
+            backend::find_model(s, model).map(|m| backend::llama_capabilities(&m)).unwrap_or_default()
+        } else {
+            let show: ShowResponse = Ollama::new(&s.ollama_host).show(model, false).await.unwrap_or_default();
+            show.capabilities
+        }
     }
 
     pub fn app_settings(&self) -> Result<AppSettings> {
@@ -131,7 +167,11 @@ impl Engine {
     pub async fn preload(&self, model: &str) -> Result<()> {
         let s = self.app_settings()?;
         let ms = self.model_settings(model)?;
-        Ollama::new(&s.ollama_host).load(model, &ms.load_options(), json!(s.keep_alive)).await
+        if Self::is_llama(&s) {
+            self.llama.server(&s, model, &ms).await.map(|_| ())
+        } else {
+            Ollama::new(&s.ollama_host).load(model, &ms.load_options(), json!(s.keep_alive)).await
+        }
     }
 
     fn history(&self, chat_id: i64, system: &str) -> Result<Vec<Message>> {
@@ -166,7 +206,8 @@ impl Engine {
         let eff = self.effective(chat_id)?;
         let ollama = Ollama::new(&settings.ollama_host);
         let policy = Policy::new(&settings.policy)?;
-        let show: ShowResponse = ollama.show(&chat.model, false).await.unwrap_or_default();
+        let caps = self.capabilities(&settings, &chat.model).await;
+        let has = |c: &str| caps.iter().any(|x| x == c);
 
         if let Some(text) = user_text {
             self.store.add_message(chat_id, "user", text, None, None, None, &json!({}))?;
@@ -179,24 +220,40 @@ impl Engine {
         self.store.touch_chat(chat_id)?;
 
         let (mut options, mut think) = request_options(&eff.model_settings, &eff.resolved);
-        if !show.capabilities.is_empty() && !show.has_capability("thinking") {
+        if !caps.is_empty() && !has("thinking") {
             think = None; // Ollama returns 400 for think on a non-thinking model
         }
-        let tools = (show.has_capability("tools")).then(|| tools::definitions(&settings)).filter(|t| !t.is_empty());
-        let ctx = Ctx {
-            chat_id,
-            settings: &settings,
-            policy: &policy,
-            ollama: &ollama,
-            sink,
-            approver,
-            cancel: &cancel,
+        let tools = has("tools").then(|| tools::definitions(&settings)).filter(|t| !t.is_empty());
+        let embedder = if Self::is_llama(&settings) {
+            Embedder::Llama { backend: &self.llama, settings: &settings }
+        } else {
+            Embedder::Ollama(&ollama)
         };
+        let ctx = Ctx { chat_id, settings: &settings, policy: &policy, embedder, sink, approver, cancel: &cancel };
+
+        // Start the model (llama.cpp) before the clock starts; loading can take a while.
+        let backend = if Self::is_llama(&settings) && self.llama.mgr.get(&chat.model).is_none() {
+            sink.emit(chat_id, TurnEvent::Status { message: format!("Loading {}…", chat.model) });
+            tokio::select! {
+                b = self.chat_backend(&settings, &chat.model) => b,
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while loading")),
+            }
+        } else {
+            self.chat_backend(&settings, &chat.model).await
+        };
+        let backend = match backend {
+            Ok(b) => b,
+            Err(e) => {
+                sink.emit(chat_id, TurnEvent::Error { message: format!("{e:#}") });
+                return Err(e);
+            }
+        };
+        let answer_on_budget = settings.thinking_budget_action == "answer" && matches!(backend, Chat::Llama(_));
 
         let b: &Budgets = &settings.budgets;
         let started = Instant::now();
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds.max(1));
-        let mut stats = TurnStats::default();
+        let mut stats = TurnStats { backend: if Self::is_llama(&settings) { "llama.cpp".into() } else { "ollama".into() }, ..Default::default() };
         let mut tracker = ToolCallTracker::default();
         let mut think_det = RepetitionDetector::new(settings.repetition.clone(), true);
 
@@ -233,7 +290,7 @@ impl Engine {
             let req_start = Instant::now();
 
             let stream = tokio::select! {
-                s = ollama.chat_stream(&req) => s,
+                s = backend.stream(&req) => s,
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
             };
             let mut stream = match stream {
@@ -250,6 +307,9 @@ impl Engine {
             };
             let mut round_eval: Option<(u64, u64)> = None;
             let mut swallowed: Option<u64> = None;
+            let mut completion_id: Option<String> = None;
+            let mut asked_to_answer = false;
+            let mut notices: Vec<String> = Vec::new();
             while stop.is_none() {
                 let next = tokio::select! {
                     _ = cancel.cancelled() => { stop = Some(StopReason::User); break; }
@@ -264,6 +324,9 @@ impl Engine {
                         break;
                     }
                 };
+                if completion_id.is_none() {
+                    completion_id = chunk.completion_id.clone();
+                }
                 if let Some(m) = &chunk.message {
                     if let Some(t) = m.thinking.as_deref().filter(|t| !t.is_empty()) {
                         if stats.ttft_ms == 0 {
@@ -275,7 +338,21 @@ impl Engine {
                         if let Some(hit) = think_det.push(t) {
                             stop = Some(StopReason::Repetition { stream: "thinking", hit });
                         } else if b.thinking_tokens > 0 && stats.thinking_tokens >= b.thinking_tokens {
-                            stop = Some(StopReason::ThinkingBudget { limit: b.thinking_tokens });
+                            // llama.cpp can end the thinking block and let the model answer;
+                            // if it keeps thinking anyway (grace of 256 tokens), stop as usual.
+                            let id = completion_id.clone().filter(|_| answer_on_budget && !asked_to_answer);
+                            let ended = match id {
+                                Some(id) => backend.end_reasoning(&id).await.unwrap_or(false),
+                                None => false,
+                            };
+                            if ended {
+                                asked_to_answer = true;
+                                let message = format!("Thinking budget ({} tokens) reached: asked the model to answer now.", b.thinking_tokens);
+                                notices.push(message.clone());
+                                sink.emit(chat_id, TurnEvent::Notice { message });
+                            } else if !asked_to_answer || stats.thinking_tokens >= b.thinking_tokens + 256 {
+                                stop = Some(StopReason::ThinkingBudget { limit: b.thinking_tokens });
+                            }
                         }
                     }
                     if !m.content.is_empty() {
@@ -304,6 +381,8 @@ impl Engine {
                         stats.prompt_tokens_per_s = fresh as f64 / (d as f64 / 1e9);
                     }
                     round_eval = chunk.eval_count.zip(chunk.eval_duration);
+                    stats.draft_tokens += chunk.draft_n.unwrap_or(0);
+                    stats.draft_accepted += chunk.draft_accepted.unwrap_or(0);
                     if content.is_empty() && thinking.is_empty() && calls.is_empty() {
                         swallowed = chunk.eval_count.filter(|n| *n > 1);
                     }
@@ -320,11 +399,14 @@ impl Engine {
             let mut meta = json!({"round": round});
             if let Some(n) = swallowed {
                 let message = format!(
-                    "The model generated {n} tokens that Ollama did not return as text or a tool call \
+                    "The model generated {n} tokens that the backend did not return as text or a tool call \
                      (usually a malformed tool call). Try again, or turn tools off for this chat."
                 );
-                meta["notice"] = json!(message);
+                notices.push(message.clone());
                 sink.emit(chat_id, TurnEvent::Notice { message });
+            }
+            if !notices.is_empty() {
+                meta["notice"] = json!(notices.join("\n"));
             }
             if let Some(r) = &stop {
                 meta["stop"] = json!({"reason": r, "message": r.message()});
@@ -477,7 +559,7 @@ impl Engine {
                 }
                 "search_memory" => {
                     let q = arg_str(args, &["query", "q"]).context("missing query")?;
-                    let r = tools::memory::search(&self.store, ctx.ollama, &ctx.settings.embedding_model, &q, 6).await?;
+                    let r = tools::memory::search(&self.store, &ctx.embedder,&ctx.settings.embedding_model, &q, 6).await?;
                     ctx.sink.emit(
                         ctx.chat_id,
                         TurnEvent::MemoryLookup { call_id: call_id.into(), kind: "search".into(), query: q.clone(), method: r.method.clone(), hits: json!(r.hits) },

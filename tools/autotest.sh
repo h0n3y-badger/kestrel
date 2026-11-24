@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run UI self-test scenarios in a hidden debug build of Kestrel.
-#   tools/autotest.sh [scenario...]     (default: all)
+#   tools/autotest.sh [scenario...]     (default: all; llama.cpp backend)
+#   KESTREL_AUTOTEST_BACKEND=ollama tools/autotest.sh chat   (same UI on Ollama)
 # Scenarios live in ui/src/autotest/index.js. Each run gets a fresh data directory,
 # so your own chats, notes and settings are never touched. No window is shown.
 set -u

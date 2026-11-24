@@ -1,11 +1,17 @@
-//! Kestrel core: everything except the GUI. Ollama client, settings, safeguards,
-//! sandboxed tools, memory/notes, downloads and system monitoring.
+//! Kestrel core: everything except the GUI. Backends (llama.cpp's llama-server,
+//! or Ollama), settings, safeguards, sandboxed tools, memory/notes, downloads
+//! and system monitoring.
 
+pub mod backend;
 pub mod disk;
 pub mod downloads;
 pub mod engine;
+pub mod fetch;
+pub mod gguf;
 pub mod guard;
 pub mod hub;
+pub mod library;
+pub mod llamacpp;
 pub mod ollama;
 pub mod sandbox;
 pub mod settings;

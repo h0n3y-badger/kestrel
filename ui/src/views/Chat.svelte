@@ -1,7 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
   import { api, listen } from '../lib/api.js';
-  import { app, refreshModels, toast } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
   import { itemsFromMessages, applyEvent } from '../lib/transcript.js';
   import { renderMarkdown } from '../lib/markdown.js';
   import { when, gb } from '../lib/format.js';
@@ -23,6 +23,8 @@
   let confirmDelete = $state(false);
   let vram = $state(null);
   let loadingModel = $state('');
+  let status = $state(''); // transient "Loading model…" from the backend
+  let thinkingNow = $derived(running && live.some((i) => i.kind === 'thinking' && !i.done));
   let scroller = $state();
   let stickToBottom = true;
 
@@ -62,7 +64,11 @@
     vram = null;
     if (!current) return;
     const ms = app.models.find((m) => m.name === current.chat.model)?.settings ?? {};
-    vram = await api.estimateVram(current.chat.model, ms).catch(() => null);
+    vram = await api.memoryPlan(current.chat.model, ms).catch(() => null);
+  }
+
+  async function answerNow() {
+    await api.answerNow(current.chat.id).catch((e) => toast(String(e)));
   }
 
   async function newChat() {
@@ -173,6 +179,7 @@
     if (s.thinking_tokens) parts.push(`${s.thinking_tokens} thinking tokens`);
     if (s.tool_calls) parts.push(`${s.tool_calls} tool call${s.tool_calls > 1 ? 's' : ''}`);
     if (s.prompt_tokens) parts.push(`prompt ${s.prompt_tokens} (${s.cached_prompt_tokens} cached)`);
+    if (s.draft_tokens) parts.push(`speculative ${Math.round((100 * s.draft_accepted) / s.draft_tokens)}% accepted`);
     return parts.join(' · ');
   }
 
@@ -182,7 +189,13 @@
     const subs = [
       listen('turn', async (e) => {
         if (!current || e.payload.chat_id !== current.chat.id) return;
-        live = applyEvent(live, e.payload.event);
+        const ev = e.payload.event;
+        if (ev.type === 'status') {
+          status = ev.message;
+          return;
+        }
+        status = '';
+        live = applyEvent(live, ev);
         await tick();
         scrollDown();
       }),
@@ -191,6 +204,7 @@
         const keep = live.filter((i) => i.kind === 'error');
         current = await api.chat(current.chat.id);
         running = false;
+        status = '';
         live = keep;
         loadChats();
         refreshModels();
@@ -230,11 +244,16 @@
         <button class="ghost" onclick={() => (confirmDelete = true)} title="Delete chat">🗑</button>
       </header>
 
-      {#if loadingModel}
-        <div class="banner info">Loading {loadingModel}…</div>
-      {:else if vram && !vram.fits}
+      {#if loadingModel || status}
+        <div class="banner info">{status || `Loading ${loadingModel}…`}</div>
+      {:else if vram && vram.verdict === 'too_big'}
+        <div class="banner bad">
+          {vram.summary}
+          <button class="small" onclick={() => (app.view = 'models')}>Adjust in Models</button>
+        </div>
+      {:else if vram && vram.verdict === 'split'}
         <div class="banner warn">
-          With its current settings, <b>{current.chat.model}</b> spills about {gb(vram.spill_bytes)} to the CPU — expect much slower replies.
+          <b>{current.chat.model}</b>: {gb(vram.vram_bytes)} on the GPU, {gb(vram.ram_bytes)} in RAM{vram.expert_layers_on_cpu ? ' (MoE experts)' : ''}. Replies will be slower than all-GPU.
           <button class="small" onclick={() => (app.view = 'models')}>Adjust in Models</button>
         </div>
       {/if}
@@ -283,7 +302,10 @@
         <div class="composer row">
           <textarea rows="3" placeholder="Message {current.chat.model}…  (Enter to send, Shift+Enter for a new line)" bind:value={input} onkeydown={keydown}></textarea>
           {#if running}
-            <button class="danger stopbtn" onclick={stop}>Stop</button>
+            <div class="col runbtns">
+              {#if thinkingNow && isLlama()}<button class="small" onclick={answerNow} title="End the thinking and let the model answer now">Answer now</button>{/if}
+              <button class="danger stopbtn" onclick={stop}>Stop</button>
+            </div>
           {:else}
             <button class="primary" onclick={send} disabled={!input.trim()}>Send</button>
           {/if}
@@ -335,6 +357,9 @@
   .banner { padding: 7px 14px; font-size: 13px; border-bottom: 1px solid var(--line); }
   .banner.warn { background: #3a3020; color: #f0d9a0; }
   .banner.info { background: #1c2733; color: var(--info); }
+  .banner.bad { background: #3a1f1f; color: #f2b0b0; }
+  .runbtns { gap: 4px; align-self: stretch; }
+  .runbtns .stopbtn { flex: 1; }
   .transcript { flex: 1; }
   .inner { max-width: 860px; margin: 0 auto; padding: 18px 22px 30px; }
   .msg.user { margin: 18px 0 8px; padding: 10px 14px; background: var(--bg-3); border-radius: 10px; position: relative; }

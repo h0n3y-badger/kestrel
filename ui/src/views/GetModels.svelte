@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, listen } from '../lib/api.js';
-  import { app, refreshModels, toast } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
   import { gb, bytes, rate, duration } from '../lib/format.js';
 
   let source = $state('ollama'); // ollama | hf
@@ -18,6 +18,11 @@
   let gpuTotal = $derived(app.snapshot?.gpus?.[0]?.total ?? 0);
   let ramTotal = $derived(app.snapshot?.ram?.total ?? 0);
   let installed = $derived(new Set(app.models.map((m) => m.name)));
+  // Ollama names (qwen3:8b), Ollama-store ids (ollama/qwen3:8b), or a finished
+  // direct download of this exact name.
+  function isInstalled(name) {
+    return installed.has(name) || installed.has(name + ':latest') || installed.has('ollama/' + name) || (downloads[name]?.state === 'done' && installed.has(downloads[name]?.model_id));
+  }
 
   // Rough fit at a 4k–8k context: weights + ~0.6 GB KV/compute + runtime, vs VRAM
   // minus the headroom from Settings. The Models view gives the exact estimate.
@@ -25,8 +30,8 @@
     if (!gpuTotal || !size) return null;
     const headroom = (app.settings?.vram_headroom_mib ?? 1024) * 1048576 + 0.4e9;
     const need = size + 0.6e9;
-    if (need <= gpuTotal - headroom) return ['ok', 'fits in VRAM'];
-    if (size <= gpuTotal + ramTotal * 0.6) return ['warn', 'partial GPU offload'];
+    if (need <= gpuTotal - headroom) return ['ok', 'fits on the GPU'];
+    if (size <= gpuTotal + ramTotal * 0.6) return ['warn', 'GPU + RAM (auto-balanced)'];
     return ['bad', 'too big for this PC'];
   }
 
@@ -123,7 +128,7 @@
       {#if picked}
         <h3>{picked}</h3>
         {#if variantsLoading}<p class="faint">Loading…</p>{/if}
-        {#if mmproj.length}<p class="faint small">Includes a vision projector ({mmproj.length} file); Ollama pulls it with the model.</p>{/if}
+        {#if mmproj.length}<p class="faint small">Includes a vision projector ({mmproj.length} file); it is downloaded with the model.</p>{/if}
         <table>
           <tbody>
             {#each variants as v}
@@ -135,7 +140,7 @@
                 <td class="num">{gb(v.size)}</td>
                 <td>{#if f}<span class="tag {f[0]}">{f[1]}</span>{/if}</td>
                 <td class="act">
-                  {#if installed.has(v.name) || installed.has(v.name + ':latest')}<span class="tag ok">installed</span>
+                  {#if isInstalled(v.name)}<span class="tag ok">installed</span>
                   {:else if d?.state === 'running'}<span class="faint small">downloading…</span>
                   {:else}<button class="small" onclick={() => download(v.name)}>{d?.state === 'paused' ? 'Resume' : 'Download'}</button>{/if}
                 </td>
@@ -151,7 +156,7 @@
 
   {#if Object.keys(downloads).length}
     <div class="dl card">
-      <div class="section-title">Downloads <span class="faint">(16 parallel streams per file via Ollama; pausing keeps what's downloaded)</span></div>
+      <div class="section-title">Downloads <span class="faint">({isLlama() ? 'direct, 8 parallel streams per file, sha256-checked' : '16 parallel streams per file via Ollama'}; pausing keeps what is downloaded)</span></div>
       {#each Object.values(downloads) as d (d.name)}
         {@const p = d.total ? (d.completed / d.total) * 100 : 0}
         <div class="drow row">

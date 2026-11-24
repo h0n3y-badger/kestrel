@@ -98,7 +98,23 @@ fn per_layer(info: &serde_json::Map<String, Value>, key: &str, i: usize) -> Opti
 impl Geometry {
     /// Build from `/api/show` with `verbose: true`.
     pub fn from_show(show: &ShowResponse) -> Option<Self> {
-        let info = &show.model_info;
+        let tensors = show.tensors.as_ref()?;
+        let list = tensors.iter().map(|t| {
+            let elems: u64 = t.shape.iter().product::<u64>().max(1);
+            (t.name.as_str(), t.shape.clone(), (elems as f64 * type_size(&t.kind).unwrap_or(2.0)) as u64)
+        });
+        Self::from_parts(&show.model_info, list)
+    }
+
+    /// Build from a GGUF header (exact tensor sizes from the file).
+    pub fn from_gguf(g: &crate::gguf::Gguf) -> Option<Self> {
+        Self::from_parts(&g.meta, g.tensors.iter().map(|t| (t.name.as_str(), t.shape.clone(), t.bytes)))
+    }
+
+    fn from_parts<'a>(
+        info: &serde_json::Map<String, Value>,
+        tensors: impl Iterator<Item = (&'a str, Vec<u64>, u64)>,
+    ) -> Option<Self> {
         let arch = info.get("general.architecture")?.as_str()?.to_string();
         let k = |s: &str| format!("{arch}.{s}");
         let n_layer = u(info.get(&k("block_count")))? as usize;
@@ -122,11 +138,9 @@ impl Geometry {
         }
         let pat = swa_pattern(&arch);
         g.is_swa = (0..n_layer).map(|i| g.swa_window > 0 && (i + 1) % pat != 0).collect();
-        let tensors = show.tensors.as_ref()?;
         let mut has_output = false;
-        for t in tensors {
-            let elems: u64 = t.shape.iter().product::<u64>().max(1);
-            let bytes = (elems as f64 * type_size(&t.kind).unwrap_or(2.0)) as u64;
+        for (name, shape, bytes) in tensors {
+            let t = Named { name, shape };
             if let Some(rest) = t.name.strip_prefix("blk.") {
                 let (idx, name) = rest.split_once('.').unwrap_or((rest, ""));
                 if let Ok(i) = idx.parse::<usize>() {
@@ -153,6 +167,11 @@ impl Geometry {
         }
         Some(g)
     }
+}
+
+struct Named<'a> {
+    name: &'a str,
+    shape: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +273,73 @@ pub fn max_ctx_that_fits(g: &Geometry, inp: &EstimateInput, correction: f64, bud
         if fits(mid * 1024) { lo = mid } else { hi = mid - 1 }
     }
     (lo * 1024).min(top)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulatedFit {
+    pub ctx: u64,
+    pub num_gpu: i64,
+    pub num_cpu_moe: u64,
+    pub estimate: Estimate,
+    pub fits_fully: bool,
+}
+
+/// What llama.cpp's `--fit` would choose, approximated with this estimator
+/// (used when `llama-fit-params` isn't available). Same order of preference:
+/// 1. everything on the GPU at the requested (or trained) context;
+/// 2. if the context is Auto, shrink it, down to `ctx_min`;
+/// 3. MoE: move expert weights of the first layers to system RAM;
+/// 4. dense: move whole layers to system RAM.
+///
+/// Values the user set are kept; only Auto ones change.
+pub fn simulate_fit(
+    g: &Geometry,
+    kv_type: &str,
+    ubatch: u64,
+    ctx: Option<u64>,
+    num_gpu: Option<i64>,
+    num_cpu_moe: Option<u64>,
+    ctx_min: u64,
+    budget: u64,
+    correction: f64,
+) -> SimulatedFit {
+    let top = if g.ctx_train > 0 { g.ctx_train } else { 131072 };
+    let inp = |c: u64, ngl: Option<i64>, moe: u64| EstimateInput { num_ctx: c, num_gpu: ngl, kv_type: kv_type.into(), num_batch: ubatch, num_cpu_moe: moe };
+    let done = |c: u64, ngl: Option<i64>, moe: u64| {
+        let e = estimate(g, &inp(c, ngl, moe), correction);
+        let fits_fully = e.gpu_bytes <= budget && e.layers_gpu == e.layers_total && moe == 0;
+        SimulatedFit { ctx: e.ctx, num_gpu: e.layers_gpu as i64, num_cpu_moe: moe, estimate: e, fits_fully }
+    };
+    let fits = |c: u64, ngl: Option<i64>, moe: u64| estimate(g, &inp(c, ngl, moe), correction).gpu_bytes <= budget;
+    let moe0 = num_cpu_moe.unwrap_or(0);
+    let want_ctx = ctx.unwrap_or(top).min(top);
+    if num_gpu.is_some() {
+        return done(want_ctx, num_gpu, moe0);
+    }
+    if fits(want_ctx, None, moe0) {
+        return done(want_ctx, None, moe0);
+    }
+    let mut c = want_ctx;
+    if ctx.is_none() {
+        let floor = ctx_min.min(top).max(256);
+        let m = max_ctx_that_fits(g, &inp(floor, None, moe0), correction, budget);
+        if m >= floor {
+            return done(m, None, moe0);
+        }
+        c = floor;
+    }
+    let is_moe = g.expert_bytes.iter().any(|b| *b > 0);
+    if is_moe && num_cpu_moe.is_none() {
+        if let Some(n) = (1..=g.n_layer as u64).find(|n| fits(c, None, *n)) {
+            return done(c, None, n);
+        }
+        // Experts all on CPU and still too big: fall through to layers.
+        let n = g.n_layer as u64;
+        let ngl = max_layers_that_fit(g, &inp(c, None, n), correction, budget);
+        return done(c, Some(ngl as i64), n);
+    }
+    let ngl = max_layers_that_fit(g, &inp(c, None, moe0), correction, budget);
+    done(c, Some(ngl as i64), moe0)
 }
 
 /// The batch size Ollama picks when `num_batch` isn't set (server/sched.go).

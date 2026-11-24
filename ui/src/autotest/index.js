@@ -37,7 +37,9 @@ function check(name, ok, detail = '') {
   return log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-const MODEL = 'qwen3:8b';
+// llama.cpp backend (the default): qwen3:8b used in place from Ollama's store.
+// KESTREL_AUTOTEST_BACKEND=ollama in tools/autotest.sh switches to the Ollama names.
+let MODEL = 'ollama/qwen3:8b';
 
 async function tab(name) {
   click(name);
@@ -65,7 +67,8 @@ async function send(text, ms = 180000) {
   const b = btn('Send');
   if (!b || b.disabled) throw new Error(`Send not clickable (disabled=${b?.disabled})`);
   click(b);
-  await until('reply to start', () => btn('Stop'), 10000);
+  // Short replies can finish (0.5 s at 120 tok/s) before Stop is ever seen.
+  await until('reply to start', () => btn('Stop') || $$('.stats, .notice, .error-box').length > before, 60000);
   await until('reply to finish', () => btn('Send') && $$('.stats, .notice, .error-box').length > before, ms);
   await sleep(300);
 }
@@ -86,21 +89,40 @@ async function answerApproval(approve) {
 const scenarios = {
   async models() {
     await tab('Models');
-    (await until('model in list', () => $$('.item').find((b) => b.textContent.includes(MODEL)))).click();
-    fill(await until('context slider', () => $('#ctx')), '16384');
-    await until('VRAM estimate', () => $('.legend'));
-    await sleep(800);
-    await check('estimate shows a fit verdict', !!($('.fit') || $('.warnbox')), $('.legend')?.textContent);
+    const item = await until('model in list', () => $$('.item').find((b) => b.querySelector('.n')?.textContent === MODEL));
+    await check('list shows a fit badge', !!item.querySelector('.tag'), item.textContent.trim());
+    item.click();
+    // Auto: llama.cpp's placement, shown before loading.
+    await until('memory plan', () => $('.mem .summary'), 30000);
+    const autoPlan = $('.mem').textContent;
+    await check('plan shows VRAM and RAM bars', $$('.mem .meter').length === 2, autoPlan.slice(0, 200));
+    await check('auto plan has a verdict', !!$('.mem .tag'), $('.mem .summary').textContent);
+    click($$('button').find((b) => b.textContent.includes('llama.cpp command')));
+    await sleep(200);
+    await check('llama.cpp command shown', /llama-server .*--fit on/.test($('.mem .cmd')?.textContent ?? ''), $('.mem .cmd')?.textContent.slice(0, 200));
+    // Manual context 16k.
+    const autoBox = $$('.chk input[type=checkbox]')[0];
+    autoBox.click();
+    await sleep(200);
+    fill(await until('context slider', () => !$('#ctx').disabled && $('#ctx')), '16384');
+    await sleep(1500);
     click(btn('Save & reload') || btn('Reload') || btn('Load'));
     await sleep(300);
-    await until('load to finish', () => !btn('Loading'), 120000);
+    await until('load to finish', () => !btn('Loading'), 180000);
     const ps = await invoke('running_models');
     const m = ps.find((x) => x.name === MODEL);
-    await check('model loaded at 16k', m?.context_length === 16384, JSON.stringify(m));
-    // Push the context far past what fits and expect the spill warning.
+    await check('model loaded at 16k', m?.ctx === 16384, JSON.stringify(m));
+    const marker = await until('measured marker', () => $('.mem .actual'), 5000).catch(() => null);
+    await check('measured VRAM shown', m?.vram > 1e9 && !!marker, `${m?.vram} B VRAM, ${m?.ram} B RAM, ${m?.offloaded?.join('/')} layers on GPU`);
+    // Server log.
+    click('Log');
+    const logText = await until('log lines', () => ($('.modal .log')?.textContent.length ?? 0) > 200 && $('.modal .log').textContent, 10000);
+    await check('server log visible', /llama|load/i.test(logText), logText.slice(0, 120));
+    click($$('.modal footer button').find((b) => b.textContent === 'Close'));
+    // Way past what fits on the GPU: the plan says split or too big.
     fill($('#ctx'), '40960');
-    await sleep(1000);
-    await check('spill warning or fit shown at 40k', !!($('.warnbox') || $('.fit')), ($('.warnbox') || $('.fit'))?.textContent.slice(0, 160));
+    await sleep(2000);
+    await check('plan at 40k reported', !!$('.mem .summary'), $('.mem .summary')?.textContent.slice(0, 200));
   },
 
   async chat() {
@@ -192,7 +214,9 @@ const scenarios = {
     await check('runaway loop stopped with visible message', stop.includes('stopped: repetition detected'), stop);
   },
 
-  async downloads() {
+  async downloads(dataDir) {
+    // Downloads go to the test's own directory, never the real models folder.
+    await setSettings(() => ({ models_dir: `${dataDir}/models` }));
     const name = 'all-minilm:22m';
     await tab('Get models');
     fill($('.searchbar input'), 'all-minilm');
@@ -225,6 +249,19 @@ const scenarios = {
     (await until('HF repo', () => $$('.res').find((r) => r.textContent.startsWith('Qwen/Qwen3-8B-GGUF')), 30000)).click();
     const q = await until('quant rows', () => $$('tr').find((r) => r.textContent.includes('hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M')), 30000);
     await check('HF quant listed with pull name, size and fit', /GB/.test(q.textContent) && !!q.querySelector('.tag'), q.textContent);
+    // A real (tiny) Hugging Face download, straight from HF, sha256-checked.
+    fill($('.searchbar input'), 'SmolLM2-135M-Instruct-GGUF');
+    click('Search');
+    (await until('tiny HF repo', () => $$('.res').find((r) => /SmolLM2-135M-Instruct-GGUF/i.test(r.textContent)), 30000)).click();
+    const tiny = await until('tiny quant row', () => $$('tr').find((r) => /:Q4_K_M/.test(r.textContent) && r.querySelector('button')), 30000);
+    const tinyName = tiny.querySelector('td').textContent;
+    click(tiny.querySelector('button'));
+    const done = await until('HF download to finish', () => $$('.dl .drow').find((r) => r.textContent.includes(tinyName) && r.textContent.includes('done')), 300000);
+    await check('HF download finished', !!done, tinyName);
+    const list = await invoke('list_models');
+    const got = list.find((m) => m.source === 'kestrel' && /SmolLM2-135M/i.test(m.name));
+    await check('HF model in library with a GPU fit', got?.fit === 'gpu', JSON.stringify(got && { name: got.name, fit: got.fit, size: got.size }));
+    await invoke('delete_model', { name: got.name });
   },
 };
 
@@ -233,7 +270,17 @@ export async function runAutotest(spec) {
   try {
     if (!fn) throw new Error(`unknown scenario ${spec.name}; have ${Object.keys(scenarios).join(', ')}`);
     await sleep(1500);
-    await log(`scenario ${spec.name}`);
+    const s = await invoke('get_settings');
+    if (spec.backend === 'ollama') {
+      MODEL = 'qwen3:8b';
+      if (s.backend !== 'ollama') {
+        // Switch, then start over so every view loads with the Ollama backend.
+        await invoke('save_settings', { settings: { ...s, backend: 'ollama' } });
+        location.reload();
+        return;
+      }
+    }
+    await log(`scenario ${spec.name} (${spec.backend || 'llamacpp'})`);
     await fn(spec.data_dir);
   } catch (e) {
     failures++;

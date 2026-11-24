@@ -65,6 +65,19 @@ pub struct ModelSettings {
     pub system_prompt: Option<String>,
     /// Learned ratio actual/estimated VRAM, refined after each load.
     pub vram_correction: Option<f64>,
+    // llama.cpp only (None = app default / auto):
+    pub num_ubatch: Option<u64>,
+    /// KV cache type ("f16", "q8_0", "q4_0").
+    pub kv_type: Option<String>,
+    /// Flash attention: "auto" | "on" | "off".
+    pub flash_attn: Option<String>,
+    /// n-gram speculative decoding.
+    pub spec_ngram: Option<bool>,
+    /// Load the vision projector (mmproj) if the model has one.
+    pub use_mmproj: Option<bool>,
+    pub mlock: Option<bool>,
+    /// Extra llama-server arguments, space separated.
+    pub extra_args: Option<String>,
 }
 
 impl ModelSettings {
@@ -137,6 +150,29 @@ pub fn request_options(ms: &ModelSettings, resolved: &[Resolved]) -> (Map<String
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    /// "llamacpp" (default) or "ollama".
+    pub backend: String,
+    /// llama-server binary ("" = find one).
+    pub llama_server: String,
+    /// Where downloads go ("" = ~/.local/share/kestrel/models).
+    pub models_dir: String,
+    /// Also offer models from the Ollama store (used in place, read-only).
+    pub use_ollama_store: bool,
+    /// Ollama store path ("" = find it).
+    pub ollama_store: String,
+    /// GGUF files added by path, used in place.
+    pub imported_files: Vec<String>,
+    /// Chat models kept loaded at once (llama.cpp); the least recently used goes first.
+    pub max_loaded_models: usize,
+    /// Default KV cache type for llama.cpp.
+    pub kv_type: String,
+    /// Default for n-gram speculative decoding.
+    pub spec_ngram: bool,
+    /// Smallest context `--fit` may shrink an Auto context to.
+    pub fit_ctx_min: u64,
+    /// When the thinking budget is reached: "answer" (end thinking, let the model
+    /// answer; llama.cpp) or "stop".
+    pub thinking_budget_action: String,
     pub ollama_host: String,
     pub policy: PolicyConfig,
     pub shell: ShellConfig,
@@ -159,6 +195,17 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            backend: crate::backend::LLAMACPP.into(),
+            llama_server: String::new(),
+            models_dir: String::new(),
+            use_ollama_store: true,
+            ollama_store: String::new(),
+            imported_files: Vec::new(),
+            max_loaded_models: 1,
+            kv_type: "f16".into(),
+            spec_ngram: true,
+            fit_ctx_min: 8192,
+            thinking_budget_action: "answer".into(),
             ollama_host: crate::ollama::DEFAULT_HOST.into(),
             policy: PolicyConfig::default(),
             shell: ShellConfig::default(),

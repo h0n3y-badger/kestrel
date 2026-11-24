@@ -1,14 +1,18 @@
 //! Kestrel desktop app: Tauri shell around kestrel-core.
 
+use kestrel_core::backend::{self, MemoryPlan, PlanInputs};
 use kestrel_core::disk::{self, DiskUsage};
-use kestrel_core::downloads::{Download, Downloads};
+use kestrel_core::downloads::{Download, Downloads, Source};
 use kestrel_core::engine::{ApprovalRequest, Approver, Engine, EventSink, TurnEvent};
-use kestrel_core::hub;
-use kestrel_core::ollama::{ModelEntry, Ollama, RunningModel};
+use kestrel_core::library::LocalModel;
+use kestrel_core::ollama::{ModelDetails, ModelEntry, Ollama, RunningModel};
 use kestrel_core::settings::{AppSettings, ModelSettings, Resolved, SAMPLING_KEYS};
 use kestrel_core::store::{AuditEntry, Chat, Note, Preset, Store, StoredMessage};
-use kestrel_core::sysmon::{Snapshot, SysMon};
+use kestrel_core::sysmon::{self, Snapshot, SysMon};
 use kestrel_core::vram::{self, Estimate, EstimateInput, Geometry};
+use kestrel_core::{gguf, hub, llamacpp};
+use std::path::PathBuf;
+use std::time::SystemTime;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,6 +37,18 @@ struct AppState {
     approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     running: Mutex<HashMap<i64, CancellationToken>>,
     geometry: Mutex<HashMap<String, Geometry>>,
+    /// Parsed GGUF headers by path (re-read when the file changes).
+    headers: Mutex<HashMap<PathBuf, (SystemTime, Arc<Header>)>>,
+}
+
+/// What Kestrel needs from a GGUF header.
+struct Header {
+    geometry: Geometry,
+    caps: Vec<String>,
+    arch: String,
+    n_params: u64,
+    quant: String,
+    defaults: HashMap<String, Value>,
 }
 
 impl AppState {
@@ -42,7 +58,128 @@ impl AppState {
     fn ollama(&self) -> Ollama {
         Ollama::new(self.settings().ollama_host)
     }
+    fn llama(&self) -> bool {
+        Engine::is_llama(&self.settings())
+    }
+
+    fn header(&self, m: &LocalModel) -> Result<Arc<Header>, String> {
+        let mtime = m.path.metadata().and_then(|x| x.modified()).map_err(err)?;
+        if let Some((t, h)) = self.headers.lock().unwrap().get(&m.path) {
+            if *t == mtime {
+                return Ok(h.clone());
+            }
+        }
+        let g = gguf::read(&m.path).map_err(|e| format!("{e:#}"))?;
+        let geometry = Geometry::from_gguf(&g).ok_or("could not read the model's layer geometry")?;
+        let mut defaults = HashMap::new();
+        // Sampling recommendations some GGUFs carry (general.sampling.*), then
+        // Ollama's params layer on top.
+        for (k, ours) in [("temp", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"), ("min_p", "min_p"), ("penalty_repeat", "repeat_penalty")] {
+            if let Some(v) = g.meta.get(&format!("general.sampling.{k}")) {
+                defaults.insert(ours.to_string(), v.clone());
+            }
+        }
+        for (k, v) in &m.defaults {
+            if SAMPLING_KEYS.contains(&k.as_str()) || k == "num_ctx" {
+                defaults.insert(k.clone(), v.clone());
+            }
+        }
+        let h = Arc::new(Header {
+            caps: backend::llama_capabilities(m),
+            arch: g.arch().to_string(),
+            n_params: g.n_params(),
+            quant: g.main_type(),
+            geometry,
+            defaults,
+        });
+        self.headers.lock().unwrap().insert(m.path.clone(), (mtime, h.clone()));
+        Ok(h)
+    }
+
+    /// Memory this model could use right now: (VRAM free incl. what it holds,
+    /// minus headroom; GPU total; GPU name; RAM free incl. what it holds).
+    fn free_for(&self, name: &str) -> (u64, u64, String, u64) {
+        let snap = self.sysmon.snapshot();
+        let gpu = snap.gpus.first();
+        let (used, total, gname) = gpu.map(|g| (g.used, g.total, g.name.clone())).unwrap_or((0, 0, String::new()));
+        let (own_gpu, own_ram) = self
+            .engine
+            .llama
+            .mgr
+            .get(name)
+            .and_then(|s| s.pid)
+            .map(|pid| {
+                let (g, r) = self.sysmon.process_usage(pid);
+                (g.unwrap_or(0), r)
+            })
+            .unwrap_or((0, 0));
+        let headroom = self.settings().vram_headroom_mib * 1024 * 1024;
+        let vram_free = (total + own_gpu).saturating_sub(used).saturating_sub(headroom);
+        (vram_free, total, gname, sysmon::ram_available() + own_ram)
+    }
 }
+
+fn human_params(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else {
+        format!("{}M", n / 1_000_000)
+    }
+}
+
+/// A loaded model, measured (both backends).
+#[derive(Serialize, Clone)]
+struct Loaded {
+    name: String,
+    vram: u64,
+    ram: u64,
+    ctx: u64,
+    pid: Option<u32>,
+    command_line: String,
+    idle_secs: u64,
+    /// (layers on GPU, total), llama.cpp only.
+    offloaded: Option<(u64, u64)>,
+    backend: String,
+}
+
+fn loaded_llama(st: &AppState) -> Vec<Loaded> {
+    st.engine
+        .llama
+        .mgr
+        .list()
+        .into_iter()
+        .filter(|i| !i.embedding)
+        .map(|i| {
+            let (gpu, rss) = i.pid.map(|p| st.sysmon.process_usage(p)).unwrap_or((None, 0));
+            Loaded {
+                name: i.id,
+                vram: gpu.unwrap_or(0),
+                ram: rss,
+                ctx: i.ctx,
+                pid: i.pid,
+                command_line: i.command_line,
+                idle_secs: i.idle_secs,
+                offloaded: i.offloaded,
+                backend: "llama.cpp".into(),
+            }
+        })
+        .collect()
+}
+
+fn loaded_from_ollama(r: RunningModel) -> Loaded {
+    Loaded {
+        vram: r.size_vram,
+        ram: r.size.saturating_sub(r.size_vram),
+        ctx: r.context_length,
+        name: r.name,
+        pid: None,
+        command_line: String::new(),
+        idle_secs: 0,
+        offloaded: None,
+        backend: "ollama".into(),
+    }
+}
+
 
 struct TauriSink(AppHandle);
 impl EventSink for TauriSink {
@@ -98,13 +235,113 @@ fn default_denylist() -> Vec<String> {
 struct ModelRow {
     #[serde(flatten)]
     entry: ModelEntry,
-    running: Option<RunningModel>,
+    running: Option<Loaded>,
     disk: Option<DiskUsage>,
     settings: ModelSettings,
+    /// "kestrel" (downloaded), "ollama" (Ollama's store, used in place),
+    /// "import" (a file added by path), "ollama-api" (Ollama backend).
+    source: String,
+    path: Option<String>,
+    has_mmproj: bool,
+    /// Where it would go with its saved settings: "gpu" | "split" | "cpu" | "too_big".
+    fit: Option<String>,
+    fit_vram: u64,
+    fit_ram: u64,
 }
 
 #[tauri::command]
 async fn list_models(st: State<'_, AppState>) -> CmdResult<Vec<ModelRow>> {
+    if st.llama() {
+        list_models_llama(&st).await
+    } else {
+        list_models_ollama(&st).await
+    }
+}
+
+/// What deleting a llama.cpp-backend model frees.
+fn llama_disk(s: &AppSettings, m: &LocalModel, all: &[LocalModel]) -> DiskUsage {
+    match m.source.as_str() {
+        "kestrel" => {
+            let mut freed = m.size;
+            // The projector goes too when no other model in the folder uses it.
+            if let Some(mm) = &m.mmproj {
+                let shared = all.iter().any(|o| o.id != m.id && o.mmproj.as_ref() == Some(mm));
+                if !shared {
+                    freed += mm.metadata().map(|x| x.len()).unwrap_or(0);
+                }
+            }
+            DiskUsage { model: m.id.clone(), total_bytes: freed, freed_bytes: freed, shared_with: vec![] }
+        }
+        "ollama" => {
+            let name = m.id.trim_start_matches("ollama/");
+            let store = if s.ollama_store.trim().is_empty() { kestrel_core::library::default_ollama_store() } else { Some(PathBuf::from(s.ollama_store.trim())) };
+            store
+                .and_then(|d| disk::usage(&d, name).ok())
+                .map(|mut u| {
+                    u.model = m.id.clone();
+                    u
+                })
+                .unwrap_or(DiskUsage { model: m.id.clone(), total_bytes: m.size, freed_bytes: m.size, shared_with: vec![] })
+        }
+        _ => DiskUsage { model: m.id.clone(), total_bytes: m.size, freed_bytes: 0, shared_with: vec![] },
+    }
+}
+
+async fn list_models_llama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
+    let s = st.settings();
+    let models = backend::local_models(&s);
+    let loaded = loaded_llama(st);
+    let mut rows = Vec::new();
+    for m in &models {
+        let h = st.header(m).ok();
+        let settings = st.engine.model_settings(&m.id).unwrap_or_default();
+        let mut fit = (None, 0, 0);
+        if let Some(h) = &h {
+            let (vram_free, gpu_total, gpu_name, ram_free) = st.free_for(&m.id);
+            if let Ok(p) = backend::memory_plan(PlanInputs {
+                settings: &s,
+                model_settings: &settings,
+                model: m,
+                geometry: &h.geometry,
+                vram_free,
+                gpu_total,
+                gpu_name,
+                ram_free,
+                use_fit_tool: false,
+            })
+            .await
+            {
+                fit = (Some(p.verdict), p.vram_bytes, p.ram_bytes);
+            }
+        }
+        rows.push(ModelRow {
+            entry: ModelEntry {
+                name: m.id.clone(),
+                size: m.size,
+                digest: String::new(),
+                modified_at: m.modified.clone(),
+                details: ModelDetails {
+                    family: h.as_ref().map(|h| h.arch.clone()).unwrap_or_default(),
+                    parameter_size: h.as_ref().map(|h| human_params(h.n_params)).unwrap_or_default(),
+                    quantization_level: h.as_ref().map(|h| h.quant.clone()).unwrap_or_default(),
+                    format: "gguf".into(),
+                },
+            },
+            running: loaded.iter().find(|l| l.name == m.id).cloned(),
+            disk: Some(llama_disk(&s, m, &models)),
+            settings,
+            source: m.source.clone(),
+            path: Some(m.path.display().to_string()),
+            has_mmproj: m.mmproj.is_some(),
+            fit: fit.0,
+            fit_vram: fit.1,
+            fit_ram: fit.2,
+        });
+    }
+    Ok(rows)
+}
+
+async fn list_models_ollama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
     let o = st.ollama();
     let tags = o.tags().await.map_err(|e| format!("Ollama not reachable at {}: {e}", o.base()))?;
     let ps = o.ps().await.unwrap_or_default();
@@ -117,10 +354,10 @@ async fn list_models(st: State<'_, AppState>) -> CmdResult<Vec<ModelRow>> {
     }
     let mut rows = Vec::new();
     for e in tags {
-        let running = ps.iter().find(|p| p.name == e.name).cloned();
+        let running = ps.iter().find(|p| p.name == e.name).cloned().map(loaded_from_ollama);
         let disk = models_dir.as_ref().and_then(|d| disk::usage(d, &e.name).ok());
         let settings = st.engine.model_settings(&e.name).unwrap_or_default();
-        rows.push(ModelRow { entry: e, running, disk, settings });
+        rows.push(ModelRow { entry: e, running, disk, settings, source: "ollama-api".into(), path: None, has_mmproj: false, fit: None, fit_vram: 0, fit_ram: 0 });
     }
     Ok(rows)
 }
@@ -137,8 +374,12 @@ struct ModelInfo {
     layers: usize,
     is_moe: bool,
     swa_window: u64,
-    /// Sampling defaults baked into the model (Modelfile PARAMETER lines).
+    /// Sampling defaults that came with the model (Modelfile PARAMETER lines,
+    /// Ollama params layer, or GGUF general.sampling.*).
     defaults: HashMap<String, Value>,
+    path: Option<String>,
+    mmproj: Option<String>,
+    source: String,
 }
 
 async fn geometry(st: &AppState, name: &str) -> CmdResult<Geometry> {
@@ -153,6 +394,39 @@ async fn geometry(st: &AppState, name: &str) -> CmdResult<Geometry> {
 
 #[tauri::command]
 async fn model_info(st: State<'_, AppState>, name: String) -> CmdResult<ModelInfo> {
+    if !st.llama() {
+        return model_info_ollama(&st, name).await;
+    }
+    let s = st.settings();
+    let m = backend::find_model(&s, &name).map_err(err)?;
+    let h = st.header(&m)?;
+    let g = &h.geometry;
+    let thinking = h.caps.iter().any(|c| c == "thinking").then(|| {
+        if h.arch == "gpt-oss" {
+            json!({"values": ["low", "medium", "high"], "default": "medium"})
+        } else {
+            json!({"values": [true, false], "default": true})
+        }
+    });
+    Ok(ModelInfo {
+        capabilities: h.caps.clone(),
+        thinking,
+        parameters: String::new(),
+        family: h.arch.clone(),
+        parameter_size: human_params(h.n_params),
+        quantization: h.quant.clone(),
+        ctx_train: g.ctx_train,
+        layers: g.n_layer + 1,
+        is_moe: g.expert_bytes.iter().any(|b| *b > 0),
+        swa_window: g.swa_window,
+        defaults: h.defaults.clone(),
+        path: Some(m.path.display().to_string()),
+        mmproj: m.mmproj.as_ref().map(|p| p.display().to_string()),
+        source: m.source.clone(),
+    })
+}
+
+async fn model_info_ollama(st: &AppState, name: String) -> CmdResult<ModelInfo> {
     let show = st.ollama().show(&name, false).await.map_err(err)?;
     let g = geometry(&st, &name).await.ok();
     let mut defaults = HashMap::new();
@@ -176,6 +450,9 @@ async fn model_info(st: State<'_, AppState>, name: String) -> CmdResult<ModelInf
         is_moe: g.as_ref().is_some_and(|g| g.expert_bytes.iter().any(|b| *b > 0)),
         swa_window: g.as_ref().map(|g| g.swa_window).unwrap_or(0),
         defaults,
+        path: show.weights_path(),
+        mmproj: None,
+        source: "ollama-api".into(),
     })
 }
 
@@ -187,6 +464,83 @@ fn save_model_settings(st: State<AppState>, name: String, settings: ModelSetting
         s.vram_correction = st.engine.model_settings(&name).ok().and_then(|m| m.vram_correction);
     }
     st.store.set_model_settings(&name, &serde_json::to_value(s).map_err(err)?).map_err(err)
+}
+
+/// Where a model will go and what it will take, before loading. llama.cpp:
+/// llama.cpp's own placement (dry run) or Kestrel's estimate of it. Ollama:
+/// Kestrel's estimate at the settings given.
+#[tauri::command]
+async fn memory_plan(st: State<'_, AppState>, name: String, settings: ModelSettings) -> CmdResult<MemoryPlan> {
+    let s = st.settings();
+    if !Engine::is_llama(&s) {
+        return memory_plan_ollama(&st, &name, &settings).await;
+    }
+    let m = backend::find_model(&s, &name).map_err(err)?;
+    let h = st.header(&m)?;
+    let (vram_free, gpu_total, gpu_name, ram_free) = st.free_for(&name);
+    let mut ms = settings;
+    if ms.vram_correction.is_none() {
+        ms.vram_correction = st.engine.model_settings(&name).ok().and_then(|x| x.vram_correction);
+    }
+    let loaded = st.engine.llama.mgr.get(&name).is_some();
+    backend::memory_plan(PlanInputs {
+        settings: &s,
+        model_settings: &ms,
+        model: &m,
+        geometry: &h.geometry,
+        vram_free,
+        gpu_total,
+        gpu_name,
+        ram_free,
+        // The dry run measures free VRAM itself, which this model's own
+        // allocation would distort while it is loaded.
+        use_fit_tool: !loaded,
+    })
+    .await
+    .map_err(err)
+}
+
+async fn memory_plan_ollama(st: &AppState, name: &str, settings: &ModelSettings) -> CmdResult<MemoryPlan> {
+    let r = estimate_vram_inner(st, name, settings).await?;
+    let e = &r.estimate;
+    let g = geometry(st, name).await?;
+    let fits_gpu = r.fits;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    Ok(MemoryPlan {
+        source: "estimate".into(),
+        ctx: e.ctx,
+        ctx_auto: settings.num_ctx.is_none(),
+        ctx_train: g.ctx_train,
+        gpu_layers: e.layers_gpu as i64,
+        gpu_layers_auto: settings.num_gpu.is_none(),
+        layers_total: e.layers_total,
+        is_moe: g.expert_bytes.iter().any(|b| *b > 0),
+        expert_layers_on_cpu: settings.num_cpu_moe.unwrap_or(0),
+        vram_bytes: e.gpu_bytes,
+        ram_bytes: e.cpu_bytes,
+        vram: backend::Parts { weights: e.weights_gpu, kv: e.kv_gpu, compute: e.compute_gpu },
+        ram: backend::Parts { weights: e.weights_cpu, kv: e.kv_cpu, compute: 0 },
+        vram_available: r.available,
+        ram_available: sysmon::ram_available(),
+        gpu_total: r.gpu_total,
+        gpu_name: String::new(),
+        verdict: if fits_gpu { "gpu" } else { "split" }.into(),
+        summary: if fits_gpu {
+            format!("Fits on the GPU: {} VRAM.", gb(e.gpu_bytes))
+        } else {
+            format!(
+                "Will spill to CPU: about {} won't fit in VRAM. Fully on the GPU up to {}k context, or {}/{} GPU layers at this context.",
+                gb(r.spill_bytes),
+                r.max_ctx_that_fits / 1024,
+                r.max_layers_that_fit,
+                e.layers_total
+            )
+        },
+        kv_type: r.kv_type,
+        command_line: String::new(),
+        warnings: if settings.num_ctx.is_none() { vec!["Ollama's default context is 4096 on cards under 23 GB.".into()] } else { vec![] },
+        elapsed_ms: 0,
+    })
 }
 
 #[derive(Serialize)]
@@ -203,12 +557,12 @@ struct VramReport {
     kv_type: String,
 }
 
-#[tauri::command]
-async fn estimate_vram(st: State<'_, AppState>, name: String, settings: ModelSettings) -> CmdResult<VramReport> {
-    let g = geometry(&st, &name).await?;
+async fn estimate_vram_inner(st: &AppState, name: &str, settings: &ModelSettings) -> CmdResult<VramReport> {
+    let name = name.to_string();
+    let g = geometry(st, &name).await?;
     let app = st.settings();
     let ctx = settings.num_ctx.unwrap_or(4096);
-    let kv_type = app_kv_type(&st);
+    let kv_type = app_kv_type(st);
     let inp = EstimateInput {
         num_ctx: ctx,
         num_gpu: settings.num_gpu,
@@ -247,19 +601,53 @@ fn app_kv_type(_st: &AppState) -> String {
 }
 
 #[tauri::command]
-async fn load_model(st: State<'_, AppState>, name: String) -> CmdResult<RunningModel> {
+async fn load_model(st: State<'_, AppState>, name: String) -> CmdResult<Loaded> {
+    if !st.llama() {
+        return load_model_ollama(&st, name).await.map(loaded_from_ollama);
+    }
+    st.engine.preload(&name).await.map_err(|e| format!("{e:#}"))?;
+    // Let CUDA finish its allocations before measuring.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let l = loaded_llama(&st).into_iter().find(|l| l.name == name).ok_or("model did not stay loaded")?;
+    // Learn how far off the estimate is, from clean all-GPU loads of dense models.
+    let s = st.settings();
+    if let (Ok(m), Some((on_gpu, total))) = (backend::find_model(&s, &name), l.offloaded) {
+        if let Ok(h) = st.header(&m) {
+            let g = &h.geometry;
+            let mut ms = st.engine.model_settings(&name).unwrap_or_default();
+            let dense = g.expert_bytes.iter().all(|b| *b == 0);
+            if dense && on_gpu == total && l.vram > 0 {
+                let spec = backend::load_spec(&s, &ms, &m);
+                let inp = EstimateInput {
+                    num_ctx: l.ctx.max(1),
+                    num_gpu: None,
+                    kv_type: spec.kv_type.unwrap_or_else(|| "f16".into()),
+                    num_batch: spec.ubatch.unwrap_or(512),
+                    num_cpu_moe: 0,
+                };
+                let est = vram::estimate(g, &inp, 1.0).gpu_bytes + vram::RUNTIME_OVERHEAD;
+                let ratio = (l.vram as f64 / est as f64).clamp(0.8, 1.25);
+                ms.vram_correction = Some(ms.vram_correction.map(|c| 0.5 * c + 0.5 * ratio).unwrap_or(ratio));
+                let _ = st.store.set_model_settings(&name, &serde_json::to_value(ms).unwrap());
+            }
+        }
+    }
+    Ok(l)
+}
+
+async fn load_model_ollama(st: &AppState, name: String) -> CmdResult<RunningModel> {
     st.engine.preload(&name).await.map_err(err)?;
     let ps = st.ollama().ps().await.map_err(err)?;
     let r = ps.into_iter().find(|p| p.name == name).ok_or("model did not stay loaded")?;
     // Learn how far off the estimate was (only for clean full-GPU loads).
     if r.size == r.size_vram {
-        if let Ok(g) = geometry(&st, &name).await {
+        if let Ok(g) = geometry(st, &name).await {
             let ms = st.engine.model_settings(&name).unwrap_or_default();
             let ctx = r.context_length.max(1);
             let inp = EstimateInput {
                 num_ctx: ctx,
                 num_gpu: ms.num_gpu,
-                kv_type: app_kv_type(&st),
+                kv_type: app_kv_type(st),
                 num_batch: ms.num_batch.unwrap_or_else(|| vram::ollama_auto_batch(ctx)),
                 num_cpu_moe: ms.num_cpu_moe.unwrap_or(0),
             };
@@ -275,29 +663,167 @@ async fn load_model(st: State<'_, AppState>, name: String) -> CmdResult<RunningM
 
 #[tauri::command]
 async fn unload_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
-    st.ollama().unload(&name).await.map_err(err)
+    if st.llama() {
+        st.engine.llama.mgr.unload(&name).await;
+        Ok(())
+    } else {
+        st.ollama().unload(&name).await.map_err(err)
+    }
 }
 
 #[tauri::command]
-async fn running_models(st: State<'_, AppState>) -> CmdResult<Vec<RunningModel>> {
-    st.ollama().ps().await.map_err(err)
+async fn running_models(st: State<'_, AppState>) -> CmdResult<Vec<Loaded>> {
+    if st.llama() {
+        Ok(loaded_llama(&st))
+    } else {
+        Ok(st.ollama().ps().await.map_err(err)?.into_iter().map(loaded_from_ollama).collect())
+    }
+}
+
+#[derive(Serialize)]
+struct DeletePreview {
+    #[serde(flatten)]
+    usage: DiskUsage,
+    /// "delete" (files go), "ollama" (removed through Ollama), "forget"
+    /// (an imported file: only removed from the list).
+    action: String,
+    files: Vec<String>,
 }
 
 #[tauri::command]
-async fn delete_preview(st: State<'_, AppState>, name: String) -> CmdResult<DiskUsage> {
+async fn delete_preview(st: State<'_, AppState>, name: String) -> CmdResult<DeletePreview> {
+    if st.llama() {
+        let s = st.settings();
+        let all = backend::local_models(&s);
+        let m = all.iter().find(|m| m.id == name).ok_or("model not found")?;
+        let usage = llama_disk(&s, m, &all);
+        let mut files: Vec<String> = m.parts.iter().map(|p| p.display().to_string()).collect();
+        if m.source == "kestrel" && usage.freed_bytes > m.size {
+            files.extend(m.mmproj.iter().map(|p| p.display().to_string()));
+        }
+        let action = match m.source.as_str() {
+            "kestrel" => "delete",
+            "ollama" => "ollama",
+            _ => "forget",
+        };
+        return Ok(DeletePreview { usage, action: action.into(), files });
+    }
     let show = st.ollama().show(&name, false).await.map_err(err)?;
     let dir = show.weights_path().and_then(|p| disk::models_dir_from_blob(&p)).ok_or("can't find the model store")?;
-    disk::usage(&dir, &name).map_err(err)
+    Ok(DeletePreview { usage: disk::usage(&dir, &name).map_err(err)?, action: "ollama".into(), files: vec![] })
 }
 
 #[tauri::command]
 async fn delete_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
+    if st.llama() {
+        st.engine.llama.mgr.unload(&name).await;
+        let mut s = st.settings();
+        let all = backend::local_models(&s);
+        let m = all.iter().find(|m| m.id == name).ok_or("model not found")?.clone();
+        match m.source.as_str() {
+            "kestrel" => {
+                let usage = llama_disk(&s, &m, &all);
+                let root = backend::models_dir(&s);
+                for p in &m.parts {
+                    std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let mut side = p.as_os_str().to_owned();
+                    side.push(".params.json");
+                    let _ = std::fs::remove_file(PathBuf::from(side));
+                }
+                if usage.freed_bytes > m.size {
+                    if let Some(mm) = &m.mmproj {
+                        let _ = std::fs::remove_file(mm);
+                    }
+                }
+                // Remove folders left empty, up to the models dir.
+                let mut dir = m.path.parent().map(|p| p.to_path_buf());
+                while let Some(d) = dir {
+                    if d == root || !d.starts_with(&root) || std::fs::remove_dir(&d).is_err() {
+                        break;
+                    }
+                    dir = d.parent().map(|p| p.to_path_buf());
+                }
+            }
+            "ollama" => {
+                let o = st.ollama();
+                let oname = name.trim_start_matches("ollama/");
+                o.delete(oname).await.map_err(|e| format!("this model lives in Ollama's store; deleting it needs Ollama running ({e})"))?;
+            }
+            _ => {
+                s.imported_files.retain(|f| PathBuf::from(f) != m.path);
+                st.store.set_setting("app", &s).map_err(err)?;
+            }
+        }
+        let _ = st.store.delete_model_settings(&name);
+        st.headers.lock().unwrap().remove(&m.path);
+        return Ok(());
+    }
     let o = st.ollama();
     let _ = o.unload(&name).await;
     o.delete(&name).await.map_err(err)?;
     let _ = st.store.delete_model_settings(&name);
     st.geometry.lock().unwrap().remove(&name);
     Ok(())
+}
+
+/// Add a GGUF file by path (used in place).
+#[tauri::command]
+fn import_gguf(st: State<AppState>, path: String) -> CmdResult<String> {
+    let m = kestrel_core::library::import_file(std::path::Path::new(path.trim())).map_err(|e| format!("{e:#}"))?;
+    let mut s = st.settings();
+    let p = m.path.display().to_string();
+    if !s.imported_files.contains(&p) {
+        s.imported_files.push(p);
+        st.store.set_setting("app", &s).map_err(err)?;
+    }
+    Ok(m.id)
+}
+
+/// The last lines a model's llama-server printed.
+#[tauri::command]
+fn server_log(st: State<AppState>, name: String) -> Vec<String> {
+    st.engine.llama.mgr.get(&name).map(|s| s.log_tail(400)).unwrap_or_default()
+}
+
+/// "Answer now": end the model's thinking in the running reply (llama.cpp).
+#[tauri::command]
+async fn answer_now(st: State<'_, AppState>, chat_id: i64) -> CmdResult<()> {
+    let chat = st.store.chat(chat_id).map_err(err)?.ok_or("no such chat")?;
+    let server = st.engine.llama.mgr.get(&chat.model).ok_or("the model isn't running")?;
+    let id = server.completion.lock().unwrap().clone().ok_or("nothing is generating")?;
+    server.end_reasoning(&id).await.map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize)]
+struct BackendStatus {
+    backend: String,
+    server: Option<String>,
+    version: String,
+    fit_tool: Option<String>,
+    gpu_libs: Option<String>,
+    models_dir: String,
+    ollama_store: Option<String>,
+    ollama: Option<String>,
+}
+
+#[tauri::command]
+async fn backend_status(st: State<'_, AppState>) -> CmdResult<BackendStatus> {
+    let s = st.settings();
+    let server = llamacpp::find_server(&s.llama_server);
+    let version = match &server {
+        Some(b) => llamacpp::server_version(b).await.unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok(BackendStatus {
+        backend: s.backend.clone(),
+        fit_tool: server.as_deref().and_then(llamacpp::find_fit_tool).map(|p| p.display().to_string()),
+        gpu_libs: server.as_deref().and_then(llamacpp::backend_dir).map(|p| p.display().to_string()),
+        server: server.map(|p| p.display().to_string()),
+        version,
+        models_dir: backend::models_dir(&s).display().to_string(),
+        ollama_store: if s.use_ollama_store { kestrel_core::library::default_ollama_store().map(|p| p.display().to_string()) } else { None },
+        ollama: st.ollama().version().await.ok(),
+    })
 }
 
 // ---------- presets ----------
@@ -475,7 +1001,9 @@ async fn hf_quants(repo: String) -> CmdResult<hub::HfQuants> {
 // (run on the GTK main thread) don't have.
 #[tauri::command]
 async fn start_download(st: State<'_, AppState>, name: String) -> CmdResult<()> {
-    st.downloads.start(st.ollama(), name);
+    let s = st.settings();
+    let source = if Engine::is_llama(&s) { Source::Direct { models_dir: backend::models_dir(&s) } } else { Source::Ollama(st.ollama()) };
+    st.downloads.start(source, name);
     Ok(())
 }
 
@@ -518,7 +1046,11 @@ fn autotest_name() -> Option<String> {
 #[tauri::command]
 fn autotest_scenario() -> Option<Value> {
     let name = autotest_name()?;
-    Some(json!({"name": name, "data_dir": std::env::var("KESTREL_DATA_DIR").unwrap_or_default()}))
+    Some(json!({
+        "name": name,
+        "data_dir": std::env::var("KESTREL_DATA_DIR").unwrap_or_default(),
+        "backend": std::env::var("KESTREL_AUTOTEST_BACKEND").unwrap_or_default(),
+    }))
 }
 
 #[tauri::command]
@@ -572,13 +1104,29 @@ fn main() {
                 approvals: Default::default(),
                 running: Default::default(),
                 geometry: Default::default(),
+                headers: Default::default(),
+            });
+            // Unload llama.cpp models idle longer than "keep loaded", and notice
+            // servers that died.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let st = handle.state::<AppState>();
+                    let keep = llamacpp::parse_keep(&st.settings().keep_alive).unwrap_or(std::time::Duration::MAX);
+                    let gone = st.engine.llama.mgr.reap(keep).await;
+                    if !gone.is_empty() {
+                        let _ = handle.emit("models_changed", json!({"unloaded": gone}));
+                    }
+                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, default_denylist,
-            list_models, model_info, save_model_settings, estimate_vram, load_model, unload_model,
-            running_models, delete_preview, delete_model, preload_model,
+            list_models, model_info, save_model_settings, memory_plan, load_model, unload_model,
+            running_models, delete_preview, delete_model, preload_model, import_gguf, server_log,
+            answer_now, backend_status,
             list_presets, save_preset, delete_preset,
             list_chats, create_chat, get_chat, update_chat, delete_chat,
             send_message, rewind_and_send, stop_reply, resolve_approval,

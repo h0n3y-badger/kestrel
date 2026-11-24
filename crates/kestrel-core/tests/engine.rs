@@ -146,7 +146,7 @@ struct Setup {
 fn setup(host: &str, tweak: impl FnOnce(&mut AppSettings, &std::path::Path)) -> Setup {
     let home = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let mut s = AppSettings { ollama_host: host.into(), ..Default::default() };
+    let mut s = AppSettings { backend: "ollama".into(), ollama_host: host.into(), ..Default::default() };
     s.shell.cwd = home.path().display().to_string();
     tweak(&mut s, home.path());
     store.set_setting("app", &s).unwrap();

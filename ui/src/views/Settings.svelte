@@ -48,13 +48,50 @@
       <div class="row"><h2 class="grow">Settings</h2><button class="primary" onclick={save} disabled={!dirty}>Save</button></div>
 
       <div class="card pad col">
-        <div class="section-title">Ollama</div>
+        <div class="section-title">Backend</div>
+        <div class="row seg">
+          <button class:on={s.backend !== 'ollama'} onclick={() => (s.backend = 'llamacpp')}>llama.cpp (llama-server)</button>
+          <button class:on={s.backend === 'ollama'} onclick={() => (s.backend = 'ollama')}>Ollama</button>
+        </div>
         <div class="grid2">
-          <label>Server <input bind:value={s.ollama_host} /></label>
           <label>Keep models loaded for <input bind:value={s.keep_alive} placeholder="30m, 2h, -1 = forever" /></label>
           <label>VRAM to keep free (MiB) <input type="number" min="0" step="128" bind:value={s.vram_headroom_mib} /></label>
-          <div class="faint small">Ollama {app.ollamaVersion || '(not reachable)'} · the headroom covers the desktop and llama.cpp's 1 GiB fit margin in the VRAM estimates.</div>
         </div>
+        {#if s.backend !== 'ollama'}
+          <div class="grid2">
+            <label>llama-server binary <input class="mono" bind:value={s.llama_server} placeholder="auto: {app.backend?.server ?? 'not found'}" /></label>
+            <label>Download models to <input class="mono" bind:value={s.models_dir} placeholder={app.backend?.models_dir ?? ''} /></label>
+            <label>Models loaded at once <input type="number" min="1" max="8" bind:value={s.max_loaded_models} /></label>
+            <label>Auto context: never below (tokens) <input type="number" min="512" step="1024" bind:value={s.fit_ctx_min} /></label>
+            <label>Default KV cache type
+              <select bind:value={s.kv_type}><option value="f16">f16 (exact)</option><option value="q8_0">q8_0 (half the memory)</option><option value="q4_0">q4_0 (quarter, lossy)</option></select>
+            </label>
+            <label>When the thinking budget runs out
+              <select bind:value={s.thinking_budget_action}><option value="answer">end thinking, let it answer</option><option value="stop">stop the reply</option></select>
+            </label>
+          </div>
+          <div class="row wrap">
+            <label class="chk"><input type="checkbox" bind:checked={s.spec_ngram} /> n-gram speculative decoding by default (lossless)</label>
+            <label class="chk"><input type="checkbox" bind:checked={s.use_ollama_store} /> Also use models from Ollama's store (in place, no copy)</label>
+          </div>
+          {#if app.backend}
+            <div class="faint small status">
+              {#if app.backend.server}
+                llama-server {app.backend.version || ''}: <code>{app.backend.server}</code>{#if app.backend.gpu_libs} · GPU backend from <code>{app.backend.gpu_libs}</code>{/if}<br />
+                Memory preview: {app.backend.fit_tool ? `llama.cpp's own dry run (${app.backend.fit_tool})` : "Kestrel's estimate (no llama-fit-params next to the server)"}<br />
+              {:else}
+                <span class="tag bad">No llama-server found.</span> Set its path above; see docs/llamacpp.md.<br />
+              {/if}
+              {#if app.backend.ollama_store}Ollama store: <code>{app.backend.ollama_store}</code>{/if}
+            </div>
+          {/if}
+        {:else}
+          <div class="grid2">
+            <label>Ollama server <input bind:value={s.ollama_host} /></label>
+            <div class="faint small">Ollama {app.ollamaVersion || app.backend?.ollama || '(not reachable)'}</div>
+          </div>
+        {/if}
+        <div class="faint small">The headroom covers the desktop and is llama.cpp's fit margin.</div>
       </div>
 
       <div class="card pad col">
@@ -145,4 +182,9 @@
   .wrap { flex-wrap: wrap; gap: 6px 22px; }
   textarea { width: 100%; }
   code { padding: 4px 8px; background: var(--bg); border-radius: 5px; }
+  .seg { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: flex-start; }
+  .seg button { border: none; border-radius: 0; background: var(--bg); }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .status { line-height: 1.9; }
+  .status code { padding: 1px 5px; }
 </style>

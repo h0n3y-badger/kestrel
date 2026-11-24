@@ -49,6 +49,27 @@ impl SysMon {
         Snapshot { gpus, ram, swap }
     }
 
+    /// What one process actually holds: (GPU bytes over all NVIDIA GPUs, resident
+    /// RAM bytes). GPU is None when the driver can't say (e.g. AMD).
+    pub fn process_usage(&self, pid: u32) -> (Option<u64>, u64) {
+        let gpu = self.nvml.as_ref().and_then(|n| {
+            let n = n.lock().unwrap();
+            let mut total = None;
+            for i in 0..n.device_count().ok()? {
+                let Ok(d) = n.device_by_index(i) else { continue };
+                for p in d.running_compute_processes().unwrap_or_default() {
+                    if p.pid == pid {
+                        if let nvml_wrapper::enums::device::UsedGpuMemory::Used(b) = p.used_gpu_memory {
+                            *total.get_or_insert(0) += b;
+                        }
+                    }
+                }
+            }
+            total
+        });
+        (gpu, process_rss(pid))
+    }
+
     fn nvidia(&self) -> Vec<GpuStat> {
         let Some(n) = &self.nvml else { return Vec::new() };
         let n = n.lock().unwrap();
@@ -103,6 +124,26 @@ fn amdgpu() -> Vec<GpuStat> {
         });
     }
     out
+}
+
+/// Resident memory of a process (anonymous + file-backed, i.e. incl. the
+/// mmapped weights that are actually in RAM), bytes.
+pub fn process_rss(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").map(|v| v.trim().trim_end_matches(" kB").trim().parse::<u64>().ok())))
+        .flatten()
+        .unwrap_or(0)
+        * 1024
+}
+
+/// RAM the system could still hand out (MemAvailable), bytes.
+pub fn ram_available() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:").and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()))
+        .unwrap_or(0)
+        * 1024
 }
 
 fn meminfo() -> (MemStat, MemStat) {

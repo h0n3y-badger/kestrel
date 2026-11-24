@@ -1,20 +1,20 @@
 //! Memory retrieval over the user's notes: FTS5 (BM25) always, plus cosine
-//! similarity over Ollama embeddings when an embedding model is configured.
+//! similarity over embeddings (llama.cpp or Ollama) when an embedding model is configured.
 //! The two rankings are merged with reciprocal rank fusion.
 
-use crate::ollama::Ollama;
+use crate::backend::Embedder;
 use crate::store::{NoteHit, Store};
 use anyhow::Result;
 use std::collections::HashMap;
 
 /// Embed notes that are new or edited since their last embedding (bounded batch).
-pub async fn refresh_embeddings(store: &Store, ollama: &Ollama, model: &str, max: usize) -> Result<usize> {
+pub async fn refresh_embeddings(store: &Store, emb: &Embedder<'_>, model: &str, max: usize) -> Result<usize> {
     let todo: Vec<_> = store.notes_needing_embedding(model)?.into_iter().take(max).collect();
     if todo.is_empty() {
         return Ok(0);
     }
     let inputs: Vec<String> = todo.iter().map(|n| format!("{}\n\n{}", n.title, n.body)).collect();
-    let vecs = ollama.embed(model, &inputs).await?;
+    let vecs = emb.embed(model, &inputs).await?;
     for (n, v) in todo.iter().zip(vecs) {
         store.set_note_embedding(n.id, model, &v)?;
     }
@@ -38,15 +38,15 @@ pub struct MemoryResult {
     pub method: String,
 }
 
-pub async fn search(store: &Store, ollama: &Ollama, embedding_model: &str, query: &str, limit: usize) -> Result<MemoryResult> {
+pub async fn search(store: &Store, emb: &Embedder<'_>, embedding_model: &str, query: &str, limit: usize) -> Result<MemoryResult> {
     let fts = store.search_notes(query, limit * 2)?;
     if embedding_model.is_empty() {
         return Ok(MemoryResult { hits: fts.into_iter().take(limit).collect(), method: "fts".into() });
     }
     // Embedding failures (model not pulled, Ollama busy) fall back to FTS only.
     let sem = async {
-        refresh_embeddings(store, ollama, embedding_model, 64).await?;
-        let q = ollama.embed(embedding_model, &[query.to_string()]).await?.pop().unwrap_or_default();
+        refresh_embeddings(store, emb, embedding_model, 64).await?;
+        let q = emb.embed(embedding_model, &[query.to_string()]).await?.pop().unwrap_or_default();
         let mut scored: Vec<(i64, f32)> =
             store.note_embeddings(embedding_model)?.into_iter().map(|(id, v)| (id, cosine(&q, &v))).collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));

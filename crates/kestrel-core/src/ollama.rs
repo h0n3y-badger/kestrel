@@ -163,6 +163,14 @@ pub struct ChatChunk {
     pub load_duration: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// llama.cpp only: id of the completion (for reasoning control).
+    #[serde(default)]
+    pub completion_id: Option<String>,
+    /// llama.cpp only: speculative draft tokens proposed / accepted.
+    #[serde(default)]
+    pub draft_n: Option<u64>,
+    #[serde(default)]
+    pub draft_accepted: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
