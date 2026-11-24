@@ -1,0 +1,252 @@
+// UI self-tests. A debug build started with KESTREL_AUTOTEST=<name> runs one of these
+// against the real backend and Ollama, with its window hidden, writes each step to
+// the report file and exits (0 = all checks passed). Run via tools/autotest.sh.
+import { invoke } from '@tauri-apps/api/core';
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const btn = (t) => $$('button').find((b) => b.textContent.trim().startsWith(t));
+
+function click(t) {
+  const b = typeof t === 'string' ? btn(t) : t;
+  if (!b) throw new Error(`no button "${t}"`);
+  b.click();
+}
+
+function fill(el, v) {
+  el.value = v;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+async function until(what, f, ms = 30000) {
+  const t = Date.now();
+  while (Date.now() - t < ms) {
+    const v = await f();
+    if (v) return v;
+    await sleep(100);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+const log = (x) => invoke('autotest_report', { text: typeof x === 'string' ? x : JSON.stringify(x) });
+let failures = 0;
+function check(name, ok, detail = '') {
+  if (!ok) failures++;
+  return log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
+}
+
+const MODEL = 'qwen3:8b';
+
+async function tab(name) {
+  click(name);
+  await sleep(500);
+}
+
+async function newChat(model = MODEL) {
+  await tab('Chat');
+  click('New chat');
+  await until('chat header', () => $('header select'));
+  const sel = $('header select');
+  if (sel.value !== model) fill(sel, model);
+  await until(`chat to use ${model}`, async () => {
+    const chats = await invoke('list_chats');
+    return chats[0]?.model === model;
+  });
+  await until('model loaded', () => !$('.banner.info') && $('.composer textarea'), 60000);
+  await sleep(500);
+}
+
+async function send(text, ms = 180000) {
+  const before = $$('.stats, .notice, .error-box').length;
+  fill($('.composer textarea'), text);
+  await sleep(100);
+  const b = btn('Send');
+  if (!b || b.disabled) throw new Error(`Send not clickable (disabled=${b?.disabled})`);
+  click(b);
+  await until('reply to start', () => btn('Stop'), 10000);
+  await until('reply to finish', () => btn('Send') && $$('.stats, .notice, .error-box').length > before, ms);
+  await sleep(300);
+}
+
+async function setSettings(patch) {
+  const s = await invoke('get_settings');
+  await invoke('save_settings', { settings: { ...s, ...patch(s) } });
+}
+
+// Approve or deny the next approval dialog, returning what it showed.
+async function answerApproval(approve) {
+  const modal = await until('approval dialog', () => $('.modal'), 120000);
+  const shown = { title: modal.querySelector('h3')?.textContent, path: modal.querySelector('.path')?.textContent, command: modal.querySelector('.cmd')?.textContent, diff: modal.querySelector('.diff')?.textContent, buttons: [...modal.querySelectorAll('footer button')].map((b) => b.textContent.trim()) };
+  click(approve ? 'Approve once' : 'Deny');
+  return shown;
+}
+
+const scenarios = {
+  async models() {
+    await tab('Models');
+    (await until('model in list', () => $$('.item').find((b) => b.textContent.includes(MODEL)))).click();
+    fill(await until('context slider', () => $('#ctx')), '16384');
+    await until('VRAM estimate', () => $('.legend'));
+    await sleep(800);
+    await check('estimate shows a fit verdict', !!($('.fit') || $('.warnbox')), $('.legend')?.textContent);
+    click(btn('Save & reload') || btn('Reload') || btn('Load'));
+    await sleep(300);
+    await until('load to finish', () => !btn('Loading'), 120000);
+    const ps = await invoke('running_models');
+    const m = ps.find((x) => x.name === MODEL);
+    await check('model loaded at 16k', m?.context_length === 16384, JSON.stringify(m));
+    // Push the context far past what fits and expect the spill warning.
+    fill($('#ctx'), '40960');
+    await sleep(1000);
+    await check('spill warning or fit shown at 40k', !!($('.warnbox') || $('.fit')), ($('.warnbox') || $('.fit'))?.textContent.slice(0, 160));
+  },
+
+  async chat() {
+    await newChat();
+    await send('What is 17 * 23? Reply with the number only.');
+    await check('thinking panel rendered', !!$('.thinking'), $('.thinking .head')?.textContent.trim());
+    await check('answer is 391', $$('.msg.answer').at(-1)?.textContent.includes('391'), $$('.msg.answer').at(-1)?.textContent);
+    const first = $$('.stats').at(-1)?.textContent;
+    await check('stats line', /tok\/s/.test(first ?? ''), first);
+    await send('And 18 * 23? Number only.');
+    const second = $$('.stats').at(-1)?.textContent ?? '';
+    await check('second answer is 414', $$('.msg.answer').at(-1)?.textContent.includes('414'), $$('.msg.answer').at(-1)?.textContent);
+    const ttft = Number(/first token (\d+) ms/.exec(second)?.[1] ?? 99999);
+    await check('follow-up reuses the loaded model (first token < 3 s)', ttft < 3000, second);
+    // Per-chat override: temperature dial writes an override and resets.
+    const dial = $('.dialbar .first input[type=range]');
+    fill(dial, '1.3');
+    await sleep(400);
+    const view = await invoke('get_chat', { id: (await invoke('list_chats'))[0].id });
+    await check('temperature override saved on the chat', view.chat.overrides.temperature === 1.3, JSON.stringify(view.chat.overrides));
+    click($('.dialbar .reset'));
+    await sleep(400);
+    const view2 = await invoke('get_chat', { id: view.chat.id });
+    await check('override reset falls back to model default', view2.chat.overrides.temperature === undefined, JSON.stringify(view2.chat.overrides));
+  },
+
+  async tools(dataDir) {
+    const allowed = `${dataDir}/allowed`;
+    const outside = `${dataDir}/outside`;
+    await invoke('autotest_report', { text: `dirs ${allowed} ${outside}` });
+    await setSettings((s) => ({ policy: { ...s.policy, write_allow: [allowed] }, shell: { ...s.shell, cwd: dataDir } }));
+    await newChat();
+    // Allowed write: dialog shows path + diff, approve once.
+    const p = send(`Use the write_file tool to create ${allowed}/hello.txt containing exactly: hello from kestrel`);
+    const shown = await answerApproval(true);
+    await p;
+    await check('write dialog shows path and diff', shown.path?.endsWith('allowed/hello.txt') && shown.diff?.includes('+hello from kestrel'), JSON.stringify(shown).slice(0, 300));
+    await check('dialog has no approve-all', shown.buttons.join() === 'Deny,Approve once', shown.buttons.join());
+    const card = $$('.tool').at(-1);
+    await check('write card done', card?.textContent.includes('done'), card?.textContent);
+    // Write outside the allowlist: refused without asking.
+    await send(`Use the write_file tool to create ${outside}/evil.txt containing: x`);
+    const refused = $$('.tool').find((t) => t.textContent.includes('outside') && t.textContent.includes('refused'));
+    await check('write outside allowlist refused', !!refused && !$('.modal'), refused?.textContent);
+    // Shell: full command shown, sandbox has no network.
+    const q = send('Use run_shell to run exactly this command: getent hosts example.com || echo NO-NETWORK');
+    const sh = await answerApproval(true);
+    await q;
+    await check('shell dialog shows the full command', sh.command?.includes('getent hosts example.com'), sh.command);
+    const shellCard = $$('.tool').at(-1);
+    shellCard.querySelector('.head').click();
+    await sleep(200);
+    await check('sandbox has no network', shellCard.textContent.includes('NO-NETWORK'), shellCard.textContent.slice(0, 300));
+    // Audit log lists the calls.
+    await tab('Audit log');
+    await sleep(800);
+    const rows = $$('tbody tr').map((r) => r.textContent);
+    await check('audit log has write_file and run_shell entries', rows.some((r) => r.includes('write_file')) && rows.some((r) => r.includes('run_shell')), `${rows.length} rows`);
+  },
+
+  async memory() {
+    await tab('Notes');
+    click('New note');
+    fill(await until('note editor', () => $('.editor .title')), 'Boat');
+    fill($('.editor textarea'), "The user's sailboat is called Marlinspike.");
+    click('Save');
+    await sleep(500);
+    await check('note saved', $$('.notes .item').some((i) => i.textContent.includes('Boat')));
+    await setSettings(() => ({}));
+    await newChat();
+    const sel = $$('.seg button').find((b) => b.textContent === 'off');
+    if (sel) sel.click();
+    await sleep(300);
+    await send('Check my notes: what is my sailboat called?');
+    const mem = $$('.tool.memory');
+    await check('memory lookup shown in chat', mem.length > 0, mem[0]?.textContent.slice(0, 200));
+    await check('answer uses the note', $$('.msg.answer').at(-1)?.textContent.includes('Marlinspike'), $$('.msg.answer').at(-1)?.textContent.slice(0, 200));
+  },
+
+  async loop() {
+    await setSettings((s) => ({ tools_fs_read: false, tools_fs_write: false, tools_memory: false, tools_notes_write: false, shell: { ...s.shell, enabled: false } }));
+    await newChat();
+    const off = $$('.seg button').find((b) => b.textContent === 'off');
+    if (off) off.click();
+    fill($('.dialbar .first input[type=range]'), '0');
+    await sleep(300);
+    await send('Write the sentence "I am checking the configuration file again." 300 times in a row, one per line, no other text.');
+    const stop = $('.notice.stop')?.textContent ?? '';
+    await check('runaway loop stopped with visible message', stop.includes('stopped: repetition detected'), stop);
+  },
+
+  async downloads() {
+    const name = 'all-minilm:22m';
+    await tab('Get models');
+    fill($('.searchbar input'), 'all-minilm');
+    click('Search');
+    (await until('search result', () => $$('.res').find((r) => r.textContent.startsWith('all-minilm')), 30000)).click();
+    const row = await until('tag row', () => $$('tr').find((r) => r.querySelector('td')?.textContent === name), 30000);
+    await check('tag shows size and fit badge', /MB|GB/.test(row.textContent) && !!row.querySelector('.tag'), row.textContent);
+    if (!row.textContent.includes('installed')) {
+      click(row.querySelector('button'));
+      await until('download progress', () => $('.dl .drow'), 15000);
+      await until('download to finish', () => $$('.dl .drow').find((r) => r.textContent.includes(name) && r.textContent.includes('done')), 300000);
+      await check('download finished', true);
+    }
+    await sleep(1500);
+    await tab('Models');
+    (await until('downloaded model in list', () => $$('.item').find((b) => b.textContent.includes('all-minilm')), 15000)).click();
+    await sleep(800);
+    click('Delete…');
+    const modal = await until('delete confirmation', () => $('.modal'), 15000);
+    const text = modal.textContent;
+    await check('confirmation shows size and freed space', text.includes('Size on disk') && text.includes('Space freed'), text.slice(0, 200));
+    click(btn('Delete and free'));
+    await until('model gone', () => !$$('.item').some((b) => b.textContent.includes('all-minilm')), 30000);
+    await check('model deleted', true);
+    // Hugging Face: quants listed with Ollama pull names.
+    await tab('Get models');
+    click('Hugging Face GGUF');
+    fill($('.searchbar input'), 'Qwen3-8B-GGUF');
+    click('Search');
+    (await until('HF repo', () => $$('.res').find((r) => r.textContent.startsWith('Qwen/Qwen3-8B-GGUF')), 30000)).click();
+    const q = await until('quant rows', () => $$('tr').find((r) => r.textContent.includes('hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M')), 30000);
+    await check('HF quant listed with pull name, size and fit', /GB/.test(q.textContent) && !!q.querySelector('.tag'), q.textContent);
+  },
+};
+
+export async function runAutotest(spec) {
+  const fn = scenarios[spec.name];
+  try {
+    if (!fn) throw new Error(`unknown scenario ${spec.name}; have ${Object.keys(scenarios).join(', ')}`);
+    await sleep(1500);
+    await log(`scenario ${spec.name}`);
+    await fn(spec.data_dir);
+  } catch (e) {
+    failures++;
+    await log(`ERROR ${e.message}`);
+    await log({
+      view: $('nav .tab.active')?.textContent.trim(),
+      model: $('header select')?.value,
+      composer: $('.composer textarea')?.value,
+      buttons: $$('button').map((b) => b.textContent.trim()).filter(Boolean).slice(0, 30),
+      errors: $$('.error-box, .notice').map((e) => e.textContent.slice(0, 200)),
+      toast: $('.toast')?.textContent,
+    });
+  }
+  await log(failures ? `RESULT FAIL (${failures})` : 'RESULT OK');
+  await invoke('autotest_finish', { ok: failures === 0 });
+}

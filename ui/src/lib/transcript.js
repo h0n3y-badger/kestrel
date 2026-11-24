@@ -8,7 +8,7 @@ export function itemsFromMessages(messages) {
     if (m.role === 'user') {
       items.push({ kind: 'user', id: m.id, text: m.content });
     } else if (m.role === 'assistant') {
-      if (m.thinking) items.push({ kind: 'thinking', id: m.id, text: m.thinking, done: true });
+      if (m.thinking) items.push({ kind: 'thinking', id: m.id, text: m.thinking, done: true, tokens: m.meta?.stats?.thinking_tokens });
       if (m.content) items.push({ kind: 'answer', id: m.id, text: m.content, stats: m.meta?.stats });
       for (const tc of m.tool_calls ?? []) {
         const it = { kind: 'tool', id: m.id, name: tc.function.name, args: tc.function.arguments, result: null };

@@ -471,9 +471,12 @@ async fn hf_quants(repo: String) -> CmdResult<hub::HfQuants> {
     hub::hf_quants(&repo).await.map_err(err)
 }
 
+// async: Downloads::start spawns onto the Tokio runtime, which sync commands
+// (run on the GTK main thread) don't have.
 #[tauri::command]
-fn start_download(st: State<AppState>, name: String) {
+async fn start_download(st: State<'_, AppState>, name: String) -> CmdResult<()> {
     st.downloads.start(st.ollama(), name);
+    Ok(())
 }
 
 #[tauri::command]
@@ -496,11 +499,34 @@ fn system_snapshot(st: State<AppState>) -> Snapshot {
     st.sysmon.snapshot()
 }
 
-/// Debug builds only: lets the automation hook report results to a file.
+// ---------- UI self-test (debug builds only) ----------
+//
+// `KESTREL_AUTOTEST=<scenario>` makes a debug build run one of the committed
+// scenarios in ui/src/autotest/ against the real backend, with its window hidden
+// and its data in `KESTREL_DATA_DIR`, then exit. Release builds have none of it.
+// See tools/autotest.sh.
+
 #[cfg(debug_assertions)]
+fn autotest_name() -> Option<String> {
+    std::env::var("KESTREL_AUTOTEST").ok().filter(|s| !s.is_empty())
+}
+#[cfg(not(debug_assertions))]
+fn autotest_name() -> Option<String> {
+    None
+}
+
 #[tauri::command]
-fn dev_report(text: String) {
-    if let Ok(path) = std::env::var("KESTREL_DEV_REPORT") {
+fn autotest_scenario() -> Option<Value> {
+    let name = autotest_name()?;
+    Some(json!({"name": name, "data_dir": std::env::var("KESTREL_DATA_DIR").unwrap_or_default()}))
+}
+
+#[tauri::command]
+fn autotest_report(text: String) {
+    if autotest_name().is_none() {
+        return;
+    }
+    if let Ok(path) = std::env::var("KESTREL_AUTOTEST_REPORT") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{text}");
@@ -508,26 +534,11 @@ fn dev_report(text: String) {
     }
 }
 
-#[cfg(not(debug_assertions))]
 #[tauri::command]
-fn dev_report(_text: String) {}
-
-/// Debug builds only: evaluate JavaScript written to $KESTREL_DEV_FIFO in the main
-/// webview, so UI tests can drive the app without touching the user's input devices.
-#[cfg(debug_assertions)]
-fn dev_eval_loop(app: AppHandle) {
-    let Ok(fifo) = std::env::var("KESTREL_DEV_FIFO") else { return };
-    std::thread::spawn(move || {
-        loop {
-            let Ok(js) = std::fs::read_to_string(&fifo) else {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                continue;
-            };
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.eval(js);
-            }
-        }
-    });
+fn autotest_finish(app: AppHandle, ok: bool) {
+    if autotest_name().is_some() {
+        app.exit(if ok { 0 } else { 1 });
+    }
 }
 
 #[tauri::command]
@@ -536,7 +547,10 @@ async fn ollama_status(st: State<'_, AppState>) -> CmdResult<String> {
 }
 
 fn main() {
-    let data = dirs::data_dir().expect("no data dir").join("kestrel");
+    let data = match (autotest_name(), std::env::var("KESTREL_DATA_DIR")) {
+        (Some(_), Ok(dir)) => std::path::PathBuf::from(dir),
+        _ => dirs::data_dir().expect("no data dir").join("kestrel"),
+    };
     let store = Arc::new(Store::open(&data.join("kestrel.db")).expect("opening database"));
     tauri::Builder::default()
         .setup(move |app| {
@@ -544,8 +558,12 @@ fn main() {
             let downloads = Downloads::new(move |d| {
                 let _ = handle.emit("download", d);
             });
-            #[cfg(debug_assertions)]
-            dev_eval_loop(app.handle().clone());
+            // The window starts hidden (tauri.conf.json) so self-tests never show it.
+            if autotest_name().is_none() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
             app.manage(AppState {
                 engine: Arc::new(Engine::new(store.clone())),
                 store: store.clone(),
@@ -567,7 +585,7 @@ fn main() {
             list_notes, save_note, delete_note, list_audit,
             search_library, library_tags, search_hf, hf_quants,
             start_download, pause_download, forget_download, list_downloads,
-            system_snapshot, ollama_status, dev_report,
+            system_snapshot, ollama_status, autotest_scenario, autotest_report, autotest_finish,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kestrel");

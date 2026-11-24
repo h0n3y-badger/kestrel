@@ -1,5 +1,6 @@
 export function gb(bytes, digits = 1) {
   if (bytes == null) return '–';
+  if (bytes < 1e8) return (bytes / 1e6).toFixed(0) + ' MB';
   return (bytes / 1e9).toFixed(digits) + ' GB';
 }
 

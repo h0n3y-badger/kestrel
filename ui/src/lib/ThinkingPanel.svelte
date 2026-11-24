@@ -22,7 +22,7 @@
     {:else}
       <span class="pulse">Thinking…</span>
     {/if}
-    <span class="faint small">~{tokens} tokens</span>
+    <span class="faint small">{item.tokens ? '' : '~'}{tokens} tokens</span>
   </button>
   {#if open}
     <div class="text scroll" bind:this={box}>{item.text}</div>
