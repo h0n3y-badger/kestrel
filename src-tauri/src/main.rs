@@ -496,6 +496,40 @@ fn system_snapshot(st: State<AppState>) -> Snapshot {
     st.sysmon.snapshot()
 }
 
+/// Debug builds only: lets the automation hook report results to a file.
+#[cfg(debug_assertions)]
+#[tauri::command]
+fn dev_report(text: String) {
+    if let Ok(path) = std::env::var("KESTREL_DEV_REPORT") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{text}");
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[tauri::command]
+fn dev_report(_text: String) {}
+
+/// Debug builds only: evaluate JavaScript written to $KESTREL_DEV_FIFO in the main
+/// webview, so UI tests can drive the app without touching the user's input devices.
+#[cfg(debug_assertions)]
+fn dev_eval_loop(app: AppHandle) {
+    let Ok(fifo) = std::env::var("KESTREL_DEV_FIFO") else { return };
+    std::thread::spawn(move || {
+        loop {
+            let Ok(js) = std::fs::read_to_string(&fifo) else {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            };
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.eval(js);
+            }
+        }
+    });
+}
+
 #[tauri::command]
 async fn ollama_status(st: State<'_, AppState>) -> CmdResult<String> {
     st.ollama().version().await.map_err(err)
@@ -510,6 +544,8 @@ fn main() {
             let downloads = Downloads::new(move |d| {
                 let _ = handle.emit("download", d);
             });
+            #[cfg(debug_assertions)]
+            dev_eval_loop(app.handle().clone());
             app.manage(AppState {
                 engine: Arc::new(Engine::new(store.clone())),
                 store: store.clone(),
@@ -531,7 +567,7 @@ fn main() {
             list_notes, save_note, delete_note, list_audit,
             search_library, library_tags, search_hf, hf_quants,
             start_download, pause_download, forget_download, list_downloads,
-            system_snapshot, ollama_status,
+            system_snapshot, ollama_status, dev_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kestrel");
