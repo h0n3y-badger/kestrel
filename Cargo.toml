@@ -5,7 +5,7 @@ members = ["crates/kestrel-core", "src-tauri"]
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
