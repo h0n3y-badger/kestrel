@@ -62,6 +62,9 @@ pub fn fetch_client(cfg: &Config, circuit: u64) -> Result<reqwest::Client> {
             Err(e) => a.error(e),
         }
     });
+    // Through a non-Tor proxy, redirects are followed by the Fetcher, which checks
+    // each target's name (async DNS) before following it.
+    let policy = if proxy_name_guard(cfg) { reqwest::redirect::Policy::none() } else { policy };
     let mut b = base(cfg, circuit)?.redirect(policy).timeout(Duration::from_millis(cfg.fetch_timeout_ms));
     if !allow_private {
         // The proxy itself is usually local (Tor, i2pd, ssh -D); its host name must
@@ -113,6 +116,45 @@ pub fn check_url(u: &url::Url, allow_private: bool) -> std::result::Result<(), S
         None => return Err("URL has no host".into()),
     };
     if is_public(ip) { Ok(()) } else { Err(format!("{ip} is not a public address; fetching local addresses is turned off")) }
+}
+
+/// Must host names be checked before fetching? Through a proxy the proxy resolves
+/// names, so the resolver guard below never sees them. For proxies other than Tor
+/// (HTTP proxies, `ssh -D`, i2pd) Kestrel resolves each name itself first. Tor is
+/// left alone on purpose: a local lookup would leak every fetched host name to
+/// the local DNS, and Tor exits refuse private addresses by default (anything
+/// they could reach is on the exit's network, not this one).
+pub fn proxy_name_guard(cfg: &Config) -> bool {
+    !cfg.allow_private_fetch && !cfg.proxy.is_empty() && !cfg.tor
+}
+
+/// The name check for `proxy_name_guard`: the host must resolve here, and only
+/// to public addresses. `.i2p` names are let through (I2P destinations, not
+/// network addresses). Literal IPs are already handled by `check_url`.
+pub async fn check_name(u: &url::Url) -> std::result::Result<(), String> {
+    let Some(url::Host::Domain(d)) = u.host() else { return Ok(()) };
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    if d.ends_with(".i2p") {
+        return Ok(());
+    }
+    let port = u.port_or_known_default().unwrap_or(443);
+    let all: Vec<SocketAddr> = match tokio::net::lookup_host((d.as_str(), port)).await {
+        Ok(a) => a.collect(),
+        Err(_) => Vec::new(),
+    };
+    names_ok(&d, &all)
+}
+
+fn names_ok(host: &str, addrs: &[SocketAddr]) -> std::result::Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!(
+            "{host} does not resolve on this computer, so Kestrel can't check that it is a public address (needed when fetching through a proxy that isn't Tor)"
+        ));
+    }
+    if let Some(a) = addrs.iter().find(|a| !is_public(a.ip())) {
+        return Err(format!("{host} points to {}, a local or private address; fetching those is turned off", a.ip()));
+    }
+    Ok(())
 }
 
 struct PublicOnly {
@@ -201,6 +243,29 @@ mod tests {
 
     fn p(s: &str) -> bool {
         is_public(s.parse().unwrap())
+    }
+
+    #[test]
+    fn proxied_name_check() {
+        let a = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        assert!(names_ok("x.com", &[a("1.1.1.1:443")]).is_ok());
+        // Any private address fails: the proxy may pick that one.
+        let e = names_ok("rebind.example", &[a("1.1.1.1:443"), a("192.168.1.1:443")]).unwrap_err();
+        assert!(e.contains("192.168.1.1"), "{e}");
+        assert!(names_ok("v6.example", &[a("[fd00::1]:443")]).is_err());
+        assert!(names_ok("gone.example", &[]).unwrap_err().contains("does not resolve"));
+        let cfg = |proxy: &str, tor, allow| Config { proxy: proxy.into(), tor, allow_private_fetch: allow, ..Config::default() };
+        assert!(proxy_name_guard(&cfg("http://127.0.0.1:8080", false, false)));
+        assert!(!proxy_name_guard(&cfg("socks5h://127.0.0.1:9050", true, false)));
+        assert!(!proxy_name_guard(&cfg("", false, false)));
+        assert!(!proxy_name_guard(&cfg("http://127.0.0.1:8080", false, true)));
+    }
+
+    #[tokio::test]
+    async fn i2p_names_pass_without_lookup() {
+        assert!(check_name(&"http://stats.i2p/".parse().unwrap()).await.is_ok());
+        assert!(check_name(&"http://1.2.3.4/".parse().unwrap()).await.is_ok());
+        assert!(check_name(&"http://kestrel-test.invalid/".parse().unwrap()).await.is_err());
     }
 
     #[test]

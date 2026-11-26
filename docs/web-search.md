@@ -57,10 +57,17 @@ around that wall would mean defeating a bot check, which kestrel-search doesn't 
   names, and IPv6 forms that wrap a private IPv4 address. This is enforced in the
   DNS resolver and re-checked on every redirect, so a public name that resolves
   to 192.168.x is refused too. You can allow them in Settings → Web search.
-  With any proxy set, names are resolved by the proxy, so only literal
-  addresses and local names are checked (a public name that points at a private
-  address is then reached from the proxy's network: harmless through Tor, whose
-  exits refuse private addresses, but not through e.g. `ssh -D` to another LAN).
+  With a proxy set, the proxy resolves names, so the resolver never sees them:
+  - **Proxies other than Tor** (HTTP proxies, `ssh -D`, i2pd): Kestrel looks
+    each name up itself before the request and before every redirect (which it
+    then follows itself), and refuses it if *any* address is private or if the
+    name doesn't resolve on this computer. `.i2p` names are let through.
+    Remaining gap: a name that resolves differently on the proxy's side
+    (split-horizon DNS, or DNS rebinding between the two lookups).
+  - **Tor** ("This proxy is Tor" ticked): no local lookup, on purpose; it would
+    send every fetched name to your normal DNS. Tor exits refuse private
+    addresses by default, and anything an exit could reach is on its network,
+    not yours. Literal addresses and local names are still refused.
 - **Approval for URLs the model wrote.** By default `web_fetch` asks first
   unless the URL appeared in a search result, a fetched page's links, or one of
   your messages. A model steered by a malicious page could otherwise send data

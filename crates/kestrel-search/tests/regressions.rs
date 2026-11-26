@@ -144,3 +144,66 @@ async fn live_tor_captcha_rotates() {
     }
     assert!(!r.results.is_empty());
 }
+
+/// A fake HTTP proxy that answers every request with a redirect to `location`
+/// and counts the requests it sees.
+async fn redirecting_proxy(location: &'static str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let h = h.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+/// Through a non-Tor proxy, a name Kestrel can't resolve itself is refused before
+/// the proxy sees it (the proxy could resolve it to anything, LAN included).
+#[tokio::test]
+async fn non_tor_proxy_refuses_unresolvable_names() {
+    let (port, hits) = redirecting_proxy("http://example.com/").await;
+    let s = Search::new(Config { proxy: format!("http://127.0.0.1:{port}"), ..Config::default() }).unwrap();
+    let e = s.fetch("http://kestrel-test.invalid/", 0, None, false, None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("does not resolve"), "{e:#}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Redirects through a non-Tor proxy are re-checked: one pointing into the LAN is refused.
+#[tokio::test]
+async fn non_tor_proxy_refuses_redirect_to_private() {
+    let (port, hits) = redirecting_proxy("http://192.168.1.1/admin").await;
+    let s = Search::new(Config { proxy: format!("http://127.0.0.1:{port}"), ..Config::default() }).unwrap();
+    // A literal public IP: no DNS needed, so the test stays offline.
+    let e = s.fetch("http://1.1.1.1/", 0, None, false, None).await.unwrap_err();
+    assert!(format!("{e:#}").contains("192.168.1.1"), "{e:#}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the private target must not be requested");
+}
+
+/// Tor: no local lookup (it would leak the name to the local DNS); Tor resolves it.
+#[tokio::test]
+async fn tor_proxy_does_not_resolve_names_locally() {
+    let (port, _users) = fake_socks().await;
+    let s = Search::new(Config { proxy: format!("socks5h://127.0.0.1:{port}"), tor: true, ..Config::default() }).unwrap();
+    let p = s.fetch("http://kestrel-test.invalid/", 0, None, false, None).await.unwrap();
+    assert!(p.text.contains("via socks"), "{}", p.text);
+}
+
+/// "Allow private addresses" turns the name check off too.
+#[tokio::test]
+async fn allow_private_skips_the_name_check() {
+    let (port, rx) = fake_proxy().await;
+    let s = Search::new(Config { proxy: format!("http://127.0.0.1:{port}"), allow_private_fetch: true, ..Config::default() }).unwrap();
+    let r = s.fetch("http://kestrel-test.invalid/", 0, None, false, None).await;
+    assert!(r.is_ok(), "{:#}", r.unwrap_err());
+    assert!(rx.await.unwrap().contains("kestrel-test.invalid"));
+}

@@ -37,6 +37,8 @@ struct Full {
 pub struct Fetcher {
     client: RwLock<reqwest::Client>,
     allow_private: bool,
+    /// Check host names before each request and redirect (non-Tor proxy).
+    guard_names: bool,
     max_bytes: usize,
     cache: Ttl<Full>,
 }
@@ -46,6 +48,7 @@ impl Fetcher {
         Ok(Self {
             client: RwLock::new(net::fetch_client(cfg, circuit)?),
             allow_private: cfg.allow_private_fetch,
+            guard_names: net::proxy_name_guard(cfg),
             max_bytes: cfg.fetch_max_bytes,
             cache: Ttl::new(32, Duration::from_secs(600)),
         })
@@ -110,13 +113,33 @@ impl Fetcher {
 
     async fn download(&self, u: url::Url, links: bool) -> Result<Full> {
         let client = self.client.read().unwrap().clone();
-        let resp = client
-            .get(u.clone())
-            .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5")
-            .header("Accept-Language", "en-US,en;q=0.7")
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("could not fetch {u}: {}", root_cause(&e)))?;
+        let mut u = u;
+        let mut redirects = 0;
+        let resp = loop {
+            if self.guard_names {
+                net::check_name(&u).await.map_err(anyhow::Error::msg)?;
+            }
+            let resp = client
+                .get(u.clone())
+                .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5")
+                .header("Accept-Language", "en-US,en;q=0.7")
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("could not fetch {u}: {}", root_cause(&e)))?;
+            // With guard_names the client doesn't follow redirects (see net::fetch_client):
+            // follow them here, checking each target like the first URL.
+            if !(self.guard_names && resp.status().is_redirection()) {
+                break resp;
+            }
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else { break resp };
+            redirects += 1;
+            if redirects > 6 {
+                bail!("{u}: too many redirects");
+            }
+            let next = u.join(loc).map_err(|e| anyhow::anyhow!("{u} redirected to a bad URL {loc}: {e}"))?;
+            net::check_url(&next, self.allow_private).map_err(anyhow::Error::msg)?;
+            u = next;
+        };
         let status = resp.status();
         let final_url = resp.url().clone();
         let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
