@@ -147,7 +147,7 @@ pub fn scan_ollama_store(store: &Path) -> Vec<LocalModel> {
 
 pub fn import_file(path: &Path) -> Result<LocalModel> {
     let path = path.canonicalize().with_context(|| format!("{} not found", path.display()))?;
-    gguf::read(&path)?; // validate
+    gguf::read_cached(&path)?; // validate (memoised: this runs on every library listing)
     let parts = gguf::split_parts(&path);
     let size = parts.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();

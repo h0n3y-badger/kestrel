@@ -37,7 +37,7 @@ fn manifest_name(rel: &Path) -> Option<String> {
 }
 
 /// name → (digest → size) for every manifest in the store.
-pub fn read_manifests(models_dir: &Path) -> Result<HashMap<String, HashMap<String, u64>>> {
+pub fn read_manifests(models_dir: &Path) -> Result<Manifests> {
     let mut out = HashMap::new();
     for sub in ["manifests", "manifests-v2"] {
         let root = models_dir.join(sub);
@@ -68,13 +68,20 @@ fn normalize(name: &str) -> String {
     if name.contains(':') { name.to_string() } else { format!("{name}:latest") }
 }
 
+pub type Manifests = HashMap<String, HashMap<String, u64>>;
+
 pub fn usage(models_dir: &Path, model: &str) -> Result<DiskUsage> {
     let all = read_manifests(models_dir)?;
+    usage_in(&all, model).with_context(|| format!("no manifest for {} in {}", normalize(model), models_dir.display()))
+}
+
+/// `usage` against manifests already read (read them once per listing, not per model).
+pub fn usage_in(all: &Manifests, model: &str) -> Option<DiskUsage> {
     let model = normalize(model);
-    let mine = all.get(&model).with_context(|| format!("no manifest for {model} in {}", models_dir.display()))?;
+    let mine = all.get(&model)?;
     let mut others: HashSet<&str> = HashSet::new();
     let mut shared_with = Vec::new();
-    for (name, blobs) in &all {
+    for (name, blobs) in all {
         if *name == model {
             continue;
         }
@@ -90,7 +97,7 @@ pub fn usage(models_dir: &Path, model: &str) -> Result<DiskUsage> {
         }
     }
     shared_with.sort();
-    Ok(DiskUsage {
+    Some(DiskUsage {
         total_bytes: mine.values().sum(),
         freed_bytes: mine.iter().filter(|(d, _)| !others.contains(d.as_str())).map(|(_, s)| s).sum(),
         shared_with,

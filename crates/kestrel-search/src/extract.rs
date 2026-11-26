@@ -34,8 +34,22 @@ fn is_junk(el: &scraper::node::Element) -> bool {
     if el.attr("style").is_some_and(|s| s.replace(' ', "").contains("display:none")) {
         return true;
     }
-    let words = el.attr("class").unwrap_or("").split_whitespace().chain(el.attr("id").into_iter());
-    words.map(|w| w.to_ascii_lowercase()).any(|w| JUNK.iter().any(|j| w == *j || w.starts_with(&format!("{j}-")) || w.ends_with(&format!("-{j}"))))
+    let words = el.attr("class").unwrap_or("").split_whitespace().chain(el.attr("id"));
+    words.into_iter().any(junk_word)
+}
+
+/// `w` is a JUNK word, or starts with "word-" / ends with "-word" (ASCII case-insensitive).
+fn junk_word(w: &str) -> bool {
+    let b = w.as_bytes();
+    JUNK.iter().any(|j| {
+        let j = j.as_bytes();
+        let n = j.len();
+        if b.len() == n {
+            return b.eq_ignore_ascii_case(j);
+        }
+        b.len() > n
+            && ((b[n] == b'-' && b[..n].eq_ignore_ascii_case(j)) || (b[b.len() - n - 1] == b'-' && b[b.len() - n..].eq_ignore_ascii_case(j)))
+    })
 }
 
 struct Out {
@@ -43,6 +57,9 @@ struct Out {
     links: Vec<(String, String)>,
     base: Option<url::Url>,
     with_links: bool,
+    /// Current element nesting, to flatten hostile deeply nested pages instead of
+    /// overflowing the stack.
+    depth: usize,
 }
 
 impl Out {
@@ -76,7 +93,22 @@ impl Out {
     }
 }
 
+/// Deeper than this, an element's text is taken flat (no Markdown structure).
+/// Real pages stay far below it; a 4 MB page of nested tags would otherwise
+/// recurse deep enough to overflow a 2 MiB async worker stack and abort the app.
+const MAX_DEPTH: usize = 200;
+
 fn walk(el: ElementRef, o: &mut Out, in_pre: bool, header_ok: bool) {
+    if o.depth >= MAX_DEPTH {
+        o.text(&el.text().collect::<String>());
+        return;
+    }
+    o.depth += 1;
+    walk_children(el, o, in_pre, header_ok);
+    o.depth -= 1;
+}
+
+fn walk_children(el: ElementRef, o: &mut Out, in_pre: bool, header_ok: bool) {
     for child in el.children() {
         match child.value() {
             Node::Text(t) => {
@@ -132,7 +164,7 @@ fn walk(el: ElementRef, o: &mut Out, in_pre: bool, header_ok: bool) {
                             .filter_map(ElementRef::wrap)
                             .filter(|x| matches!(x.value().name(), "td" | "th"))
                             .map(|cell| {
-                                let mut sub = Out { s: String::new(), links: Vec::new(), base: o.base.clone(), with_links: false };
+                                let mut sub = Out { s: String::new(), links: Vec::new(), base: o.base.clone(), with_links: false, depth: o.depth };
                                 walk(cell, &mut sub, false, header_ok);
                                 sub.s.split_whitespace().collect::<Vec<_>>().join(" ")
                             })
@@ -215,7 +247,7 @@ pub fn extract(html: &str, base: Option<&url::Url>, with_links: bool) -> Extract
         let n = text_len(*e);
         n >= 200 && n * 4 >= body_len
     });
-    let mut o = Out { s: String::new(), links: Vec::new(), base: base.cloned(), with_links };
+    let mut o = Out { s: String::new(), links: Vec::new(), base: base.cloned(), with_links, depth: 0 };
     match main {
         Some(m) => walk(m, &mut o, false, true),
         None => walk(root, &mut o, false, false),
@@ -267,6 +299,16 @@ mod tests {
         assert!(e.text.contains("| k | v |\n| a | 1 |"), "{}", e.text);
         assert!(!e.text.contains("cookies") && !e.text.contains("Home") && !e.text.contains("var x") && !e.text.contains("Copyright"));
         assert_eq!(e.links, vec![("a link".to_string(), "https://ex.com/docs".to_string())]);
+    }
+
+    #[test]
+    fn junk_words() {
+        for w in ["cookie", "Cookie-Banner", "site-sidebar", "ADS", "share-buttons", "gdpr"] {
+            assert!(junk_word(w), "{w}");
+        }
+        for w in ["content", "cookies2", "adsense", "shared", "xsidebar", "-", "", "a-ads-b"] {
+            assert!(!junk_word(w), "{w}");
+        }
     }
 
     #[test]

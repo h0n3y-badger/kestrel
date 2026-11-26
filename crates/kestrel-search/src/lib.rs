@@ -30,7 +30,8 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub use engines::Engine;
@@ -54,6 +55,12 @@ pub struct Config {
     /// Proxy for all requests ("socks5h://127.0.0.1:9050", "http://…"); "" = none.
     /// Proxies from the environment are ignored so results don't depend on it.
     pub proxy: String,
+    /// The proxy is a Tor SOCKS port. Requests then carry a SOCKS user name that
+    /// picks the circuit (Tor isolates streams by SOCKS credentials, on by default).
+    pub tor: bool,
+    /// With `tor`: when an engine shows a captcha or rate limit, switch to a new
+    /// circuit (new exit address) and ask that engine once more before benching it.
+    pub tor_new_circuit: bool,
     pub cache_ttl_secs: u64,
     pub cache_entries: usize,
     /// Let `web_fetch` reach loopback, LAN, Tailscale/CGNAT, Yggdrasil and other
@@ -81,6 +88,8 @@ impl Default for Config {
             safesearch: 1,
             language: "en-US".into(),
             proxy: String::new(),
+            tor: false,
+            tor_new_circuit: true,
             cache_ttl_secs: 900,
             cache_entries: 256,
             allow_private_fetch: false,
@@ -147,7 +156,9 @@ impl Query {
 
 pub struct Search {
     cfg: Config,
-    client: reqwest::Client,
+    client: RwLock<reqwest::Client>,
+    /// Tor circuit number (see [`net::tor_circuits`]); bumped on a captcha.
+    circuit: AtomicU64,
     fetcher: fetch::Fetcher,
     cache: cache::Ttl<SearchResponse>,
     benched: Mutex<HashMap<Engine, Instant>>,
@@ -155,10 +166,10 @@ pub struct Search {
 
 impl Search {
     pub fn new(cfg: Config) -> Result<Self> {
-        let client = net::search_client(&cfg)?;
-        let fetcher = fetch::Fetcher::new(&cfg)?;
+        let client = RwLock::new(net::search_client(&cfg, 0)?);
+        let fetcher = fetch::Fetcher::new(&cfg, 0)?;
         let cache = cache::Ttl::new(cfg.cache_entries, Duration::from_secs(cfg.cache_ttl_secs));
-        Ok(Self { cfg, client, fetcher, cache, benched: Mutex::new(HashMap::new()) })
+        Ok(Self { cfg, client, circuit: AtomicU64::new(0), fetcher, cache, benched: Mutex::new(HashMap::new()) })
     }
 
     pub fn config(&self) -> &Config {
@@ -168,18 +179,23 @@ impl Search {
     /// Open connections to the configured engines ahead of the first search, so
     /// it doesn't pay for DNS + TCP + TLS. Errors are ignored.
     pub async fn warm_up(&self) {
+        let client = self.client.read().unwrap().clone();
         let futs: Vec<_> = self
             .engine_list(None)
             .into_iter()
-            .map(|e| self.client.head(e.origin()).timeout(Duration::from_millis(self.cfg.timeout_ms)).send())
+            .map(|e| client.head(e.origin()).timeout(Duration::from_millis(self.cfg.timeout_ms)).send())
             .collect();
         futures_util::future::join_all(futs).await;
     }
 
     fn engine_list(&self, names: Option<&[String]>) -> Vec<Engine> {
         let names = names.unwrap_or(&self.cfg.engines);
-        let mut v: Vec<Engine> = names.iter().filter_map(|n| Engine::from_name(n)).collect();
-        v.dedup();
+        let mut v: Vec<Engine> = Vec::new();
+        for e in names.iter().filter_map(|n| Engine::from_name(n)) {
+            if !v.contains(&e) {
+                v.push(e);
+            }
+        }
         v
     }
 
@@ -226,12 +242,16 @@ impl Search {
             }
         }
 
+        let rotate = self.cfg.tor_new_circuit && net::tor_circuits(&self.cfg);
+        let circuit = self.circuit.load(Ordering::Acquire);
+        let client = self.client.read().unwrap().clone();
+        let mut retry: Vec<(Engine, String)> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
         let mut pending: FuturesUnordered<_> = live
             .iter()
             .map(|&e| {
                 let t0 = Instant::now();
-                let fut = engines::run(&self.client, e, &text, page, &self.cfg);
+                let fut = engines::run(&client, e, &text, page, &self.cfg);
                 async move { (e, tokio::time::timeout_at(deadline, fut).await, t0.elapsed()) }
             })
             .collect();
@@ -251,6 +271,7 @@ impl Search {
                     reports.push(EngineReport { engine: e.name().into(), ok: true, results: hits.len(), ms, error: None, blocked: false });
                     lists.push((e, hits));
                 }
+                Ok(Err(err)) if err.bench && rotate => retry.push((e, err.message)),
                 Ok(Err(err)) => {
                     if err.bench {
                         self.benched.lock().unwrap().insert(e, Instant::now() + Duration::from_secs(self.cfg.bench_secs));
@@ -261,6 +282,9 @@ impl Search {
             }
         }
         drop(pending); // cancels engines still running
+        if !retry.is_empty() {
+            self.retry_on_new_circuit(circuit, &retry, &text, page, &mut lists, &mut reports).await;
+        }
         for e in live.iter().filter(|e| !done.contains(e)) {
             reports.push(EngineReport {
                 engine: e.name().into(),
@@ -278,6 +302,70 @@ impl Search {
             self.cache.put(key, resp.clone());
         }
         Ok(resp)
+    }
+
+    /// Switch to a new Tor circuit, unless another search already did since
+    /// `seen` was read. Engines benched on the old exit get another chance.
+    /// Returns the client for the current circuit.
+    pub fn new_circuit(&self, seen: u64) -> reqwest::Client {
+        if self.circuit.compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            match (net::search_client(&self.cfg, seen + 1), net::fetch_client(&self.cfg, seen + 1)) {
+                (Ok(s), Ok(f)) => {
+                    *self.client.write().unwrap() = s;
+                    self.fetcher.set_client(f);
+                    self.benched.lock().unwrap().clear();
+                }
+                (Err(e), _) | (_, Err(e)) => eprintln!("kestrel-search: new Tor circuit failed: {e:#}"),
+            }
+        }
+        self.client.read().unwrap().clone()
+    }
+
+    /// Tor circuit number in use (0 = the first).
+    pub fn circuit(&self) -> u64 {
+        self.circuit.load(Ordering::Acquire)
+    }
+
+    /// Engines that showed a captcha on circuit `circuit`: ask each once more on
+    /// a new circuit; bench the ones that are still blocked.
+    async fn retry_on_new_circuit(
+        &self,
+        circuit: u64,
+        blocked: &[(Engine, String)],
+        text: &str,
+        page: u32,
+        lists: &mut Vec<(Engine, Vec<engines::RawHit>)>,
+        reports: &mut Vec<EngineReport>,
+    ) {
+        let client = self.new_circuit(circuit);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
+        let runs = blocked.iter().map(|(e, first)| {
+            let client = &client;
+            async move {
+                let t0 = Instant::now();
+                (*e, first, tokio::time::timeout_at(deadline, engines::run(client, *e, text, page, &self.cfg)).await, t0.elapsed())
+            }
+        });
+        for (e, first, res, took) in futures_util::future::join_all(runs).await {
+            let ms = took.as_millis() as u64;
+            match res {
+                Ok(Ok(hits)) => {
+                    reports.push(EngineReport { engine: e.name().into(), ok: true, results: hits.len(), ms, error: None, blocked: false });
+                    lists.push((e, hits));
+                }
+                Ok(Err(err)) => {
+                    if err.bench {
+                        self.benched.lock().unwrap().insert(e, Instant::now() + Duration::from_secs(self.cfg.bench_secs));
+                    }
+                    let message = format!("{first}; on a new Tor circuit: {}", err.message);
+                    reports.push(EngineReport { engine: e.name().into(), ok: false, results: 0, ms, error: Some(message), blocked: err.bench });
+                }
+                Err(_) => {
+                    let message = format!("{first}; timed out on a new Tor circuit");
+                    reports.push(EngineReport { engine: e.name().into(), ok: false, results: 0, ms, error: Some(message), blocked: false });
+                }
+            }
+        }
     }
 
     /// Engines currently benched, with seconds left.

@@ -228,7 +228,7 @@ pub(crate) fn collapse(s: &str) -> String {
 }
 
 fn looks_like_captcha(body: &str) -> bool {
-    let head = &body[..body.len().min(4000)].to_ascii_lowercase();
+    let head = &body[..body.floor_char_boundary(4000)].to_ascii_lowercase();
     head.contains("<title>captcha") || head.contains("anomaly-modal") || head.contains("challenge-form") || head.contains("unusual traffic")
 }
 

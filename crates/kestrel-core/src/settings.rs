@@ -146,6 +146,65 @@ pub fn request_options(ms: &ModelSettings, resolved: &[Resolved]) -> (Map<String
     (opts, think)
 }
 
+/// Per-chat tool switches, stored in the chat's overrides under "tools".
+/// `None` = use the app setting. MCP servers are keyed by name; a server turned
+/// off here stays connected for other chats, its tools just aren't offered.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ChatTools {
+    pub fs_read: Option<bool>,
+    pub fs_write: Option<bool>,
+    pub memory: Option<bool>,
+    pub notes_write: Option<bool>,
+    pub web: Option<bool>,
+    pub shell: Option<bool>,
+    pub mcp: std::collections::BTreeMap<String, bool>,
+}
+
+impl ChatTools {
+    pub fn from_overrides(overrides: &Value) -> Self {
+        overrides.get("tools").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    /// Settings with this chat's tool switches applied.
+    pub fn apply(&self, s: &mut AppSettings) {
+        let set = |dst: &mut bool, v: Option<bool>| {
+            if let Some(v) = v {
+                *dst = v;
+            }
+        };
+        set(&mut s.tools_fs_read, self.fs_read);
+        set(&mut s.tools_fs_write, self.fs_write);
+        set(&mut s.tools_memory, self.memory);
+        set(&mut s.tools_notes_write, self.notes_write);
+        set(&mut s.tools_web, self.web);
+        set(&mut s.shell.enabled, self.shell);
+    }
+
+    /// Is an MCP server's toolset offered in this chat (given it's enabled app-wide)?
+    pub fn mcp_on(&self, server: &str) -> bool {
+        self.mcp.get(server).copied().unwrap_or(true)
+    }
+}
+
+/// Is a model-facing tool name allowed under these (chat-applied) settings?
+/// Used to refuse calls to tools that weren't offered: models sometimes call
+/// tools from memory or from earlier in the conversation.
+pub fn tool_allowed(s: &AppSettings, chat: &ChatTools, name: &str) -> bool {
+    match name {
+        "list_dir" | "read_file" | "search_files" => s.tools_fs_read,
+        "write_file" => s.tools_fs_write,
+        "search_memory" | "read_note" => s.tools_memory,
+        "create_note" | "update_note" => s.tools_notes_write,
+        "web_search" | "web_fetch" | "fetch_url" => s.tools_web,
+        "run_shell" => s.shell.enabled,
+        other => match other.split_once("__") {
+            Some((server, _)) => chat.mcp_on(server) && s.mcp_servers.iter().any(|m| m.enabled && m.name == server),
+            None => true, // unknown names fail later with "unknown tool"
+        },
+    }
+}
+
 /// App-wide settings (stored under the "app" key).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -255,5 +314,28 @@ mod tests {
         assert_eq!(opts["temperature"], json!(1.1));
         assert_eq!(think, Some(json!("low")));
         assert!(!opts.contains_key("think"));
+    }
+
+    #[test]
+    fn chat_tool_switches() {
+        let mut s = AppSettings::default();
+        s.mcp_servers.push(crate::mcp::McpServerConfig { name: "gh".into(), ..Default::default() });
+        s.mcp_servers.push(crate::mcp::McpServerConfig { name: "off".into(), enabled: false, ..Default::default() });
+        let over = json!({"temperature": 0.5, "tools": {"web": false, "shell": true, "mcp": {"gh": false}}});
+        let ct = ChatTools::from_overrides(&over);
+        ct.apply(&mut s);
+        assert!(!s.tools_web && s.shell.enabled && s.tools_fs_read);
+        assert!(!tool_allowed(&s, &ct, "web_search") && !tool_allowed(&s, &ct, "fetch_url"));
+        assert!(tool_allowed(&s, &ct, "run_shell") && tool_allowed(&s, &ct, "read_file"));
+        assert!(!tool_allowed(&s, &ct, "gh__search"));
+        // Off app-wide stays off whatever the chat says.
+        assert!(!tool_allowed(&s, &ct, "off__x"));
+        // Sampling still parses with the extra key present.
+        let samp: Sampling = serde_json::from_value(over).unwrap();
+        assert_eq!(samp.temperature, Some(0.5));
+        // No overrides = app settings untouched.
+        let mut d = AppSettings::default();
+        ChatTools::from_overrides(&json!({})).apply(&mut d);
+        assert_eq!(d, AppSettings::default());
     }
 }

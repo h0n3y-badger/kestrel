@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -73,7 +73,7 @@ pub fn type_name(id: u32) -> &'static str {
 }
 
 struct R<T: Read> {
-    r: T,
+    r: BufReader<T>,
     pos: u64,
 }
 
@@ -104,7 +104,9 @@ impl<T: Read + Seek> R<T> {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
     fn skip(&mut self, n: u64) -> Result<()> {
-        self.r.seek(SeekFrom::Current(n as i64))?;
+        // seek_relative keeps the buffer when the target is inside it
+        // (Seek::seek on a BufReader always discards it).
+        self.r.seek_relative(n as i64)?;
         self.pos += n;
         Ok(())
     }
@@ -141,6 +143,14 @@ impl<T: Read + Seek> R<T> {
         if n > 64 {
             match fixed {
                 Some(sz) => self.skip(sz * n)?,
+                // String arrays (vocab, merges: 100k+ entries): skip by length,
+                // no String/Value allocation per entry.
+                None if et == 8 => {
+                    for _ in 0..n {
+                        let len = self.u64()?;
+                        self.skip(len)?;
+                    }
+                }
                 None => {
                     for _ in 0..n {
                         self.value(et)?;
@@ -221,6 +231,25 @@ pub fn read(path: &Path) -> Result<Gguf> {
     Ok(g)
 }
 
+/// `read`, memoised per path; re-read when the file's mtime or length changes.
+pub fn read_cached(path: &Path) -> Result<std::sync::Arc<Gguf>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Key = (std::time::SystemTime, u64);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Key, Arc<Gguf>)>>> = OnceLock::new();
+    let md = path.metadata().with_context(|| format!("opening {}", path.display()))?;
+    let key = (md.modified()?, md.len());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, g)) = cache.lock().unwrap().get(path) {
+        if *k == key {
+            return Ok(g.clone());
+        }
+    }
+    let g = Arc::new(read(path)?);
+    cache.lock().unwrap().insert(path.to_path_buf(), (key, g.clone()));
+    Ok(g)
+}
+
 impl Gguf {
     pub fn arch(&self) -> &str {
         self.meta.get("general.architecture").and_then(Value::as_str).unwrap_or("")
@@ -252,7 +281,10 @@ impl Gguf {
     /// What the chat template supports, judged from its text the same way
     /// llama.cpp's template-caps probe would in practice.
     pub fn capabilities(&self) -> Vec<String> {
-        let t = self.chat_template();
+        self.capabilities_with(self.chat_template())
+    }
+    /// Same, judged from template `t` (e.g. a bundled fallback).
+    pub fn capabilities_with(&self, t: &str) -> Vec<String> {
         let mut caps = Vec::new();
         if self.meta.contains_key(&format!("{}.pooling_type", self.arch())) && t.is_empty() {
             caps.push("embedding".into());
@@ -293,7 +325,15 @@ mod tests {
         b.extend(b"GGUF");
         b.extend(3u32.to_le_bytes());
         b.extend(2u64.to_le_bytes());
-        b.extend(2u64.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        // A long string array (like the vocab): skipped, kept as its length.
+        s(&mut b, "tokenizer.ggml.tokens");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(100u64.to_le_bytes());
+        for i in 0..100 {
+            s(&mut b, &format!("tok{i}"));
+        }
         s(&mut b, "general.architecture");
         b.extend(8u32.to_le_bytes());
         s(&mut b, "llama");
@@ -322,5 +362,7 @@ mod tests {
         assert_eq!(g.tensors[0].bytes, 64);
         assert_eq!(g.tensors[1].bytes, 64);
         assert_eq!(g.n_params(), 32);
+        assert_eq!(g.meta["tokenizer.ggml.tokens"]["array_len"], 100);
+        assert!(std::sync::Arc::ptr_eq(&read_cached(&p).unwrap(), &read_cached(&p).unwrap()));
     }
 }

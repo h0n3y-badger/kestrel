@@ -9,11 +9,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent("kestrel/0.1 (local model manager)")
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .expect("client")
+    // One client for the process: keeps the connection pool and TLS sessions.
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("kestrel/0.1 (local model manager)")
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("client")
+    })
+    .clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

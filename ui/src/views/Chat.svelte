@@ -9,6 +9,7 @@
   import ToolCard from '../lib/ToolCard.svelte';
   import Modal from '../lib/Modal.svelte';
   import DialBar from './DialBar.svelte';
+  import ModelSettingsDialog from './ModelSettingsDialog.svelte';
 
   let chats = $state([]);
   let current = $state(null); // ChatView from the backend
@@ -20,7 +21,12 @@
   let editing = $state(null); // {id, text}
   let showSystem = $state(false);
   let systemDraft = $state('');
-  let confirmDelete = $state(false);
+  let confirmDelete = $state(null); // {ids, titles}
+  let selecting = $state(false); // chat list select mode
+  let picked = $state([]); // chat ids ticked in select mode
+  let showModelSettings = $state(false);
+  let modelBusy = $state('');
+  let modelLoaded = $derived(current ? app.running.find((r) => r.name === current.chat.model) : null);
   let vram = $state(null);
   let loadingModel = $state('');
   let status = $state(''); // transient "Loading model…" from the backend
@@ -38,6 +44,9 @@
   }
 
   async function open(id) {
+    pending = [];
+    clearTimeout(flushTimer);
+    flushTimer = null;
     current = await api.chat(id);
     running = current.running;
     live = [];
@@ -148,12 +157,59 @@
     await api.rewindAndSend(current.chat.id, id, text).catch((e) => ((running = false), toast(String(e))));
   }
 
-  async function removeChat() {
-    await api.deleteChat(current.chat.id);
-    confirmDelete = false;
-    current = null;
+  function askDelete(ids) {
+    if (!ids.length) return;
+    confirmDelete = { ids, titles: ids.map((id) => chats.find((c) => c.id === id)?.title ?? 'chat') };
+  }
+
+  async function removeChats() {
+    const { ids } = confirmDelete;
+    confirmDelete = null;
+    try {
+      await api.deleteChats(ids);
+    } catch (e) {
+      toast(String(e));
+    }
+    picked = picked.filter((id) => !ids.includes(id));
+    if (!picked.length) selecting = false;
+    const wasOpen = current && ids.includes(current.chat.id);
     await loadChats();
-    if (chats.length) open(chats[0].id);
+    if (wasOpen) {
+      current = null;
+      if (chats.length) open(chats[0].id);
+    }
+    toast(ids.length > 1 ? `Deleted ${ids.length} chats.` : 'Chat deleted.');
+  }
+
+  function togglePick(id) {
+    picked = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
+  }
+
+  async function unloadModel() {
+    modelBusy = 'unload';
+    try {
+      await api.unloadModel(current.chat.model);
+      toast(`Unloaded ${current.chat.model}. It loads again when you send a message.`);
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      modelBusy = '';
+    }
+  }
+
+  async function loadModel() {
+    modelBusy = 'load';
+    loadingModel = current.chat.model;
+    try {
+      await api.loadModel(current.chat.model);
+      await refreshModels();
+      checkVram();
+    } catch (e) {
+      toast(`Couldn't load ${current.chat.model}: ${String(e).split('\n')[0]}`);
+    } finally {
+      modelBusy = '';
+      loadingModel = '';
+    }
   }
 
   function scrollDown(force = false) {
@@ -183,6 +239,21 @@
     return parts.join(' · ');
   }
 
+  let pending = [];
+  let flushTimer = null;
+  async function flushTurn() {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!pending.length) return;
+    const evs = pending;
+    pending = [];
+    let l = live;
+    for (const ev of evs) l = applyEvent(l, ev);
+    live = l;
+    await tick();
+    scrollDown();
+  }
+
   onMount(() => {
     loadChats().then(() => chats.length && open(chats[0].id));
     api.presets().then((p) => (presets = p));
@@ -195,12 +266,14 @@
           return;
         }
         status = '';
-        live = applyEvent(live, ev);
-        await tick();
-        scrollDown();
+        // Fast models send hundreds of events a second: apply them in batches, one
+        // render and one scroll (layout) per batch instead of per token.
+        pending.push(ev);
+        flushTimer ??= setTimeout(flushTurn, 30);
       }),
       listen('turn_finished', async (e) => {
         if (!current || e.payload.chat_id !== current.chat.id) return;
+        flushTurn();
         const keep = live.filter((i) => i.kind === 'error');
         current = await api.chat(current.chat.id);
         running = false;
@@ -216,13 +289,34 @@
 
 <div class="chat">
   <aside class="list col">
-    <button class="primary" onclick={newChat}>New chat</button>
+    {#if selecting}
+      <div class="row selbar">
+        <button class="small" onclick={() => (picked = picked.length === chats.length ? [] : chats.map((c) => c.id))}>{picked.length === chats.length ? 'None' : 'All'}</button>
+        <button class="danger small grow" onclick={() => askDelete(picked)} disabled={!picked.length}>Delete {picked.length || ''}</button>
+        <button class="ghost small" onclick={() => ((selecting = false), (picked = []))}>Done</button>
+      </div>
+    {:else}
+      <div class="row">
+        <button class="primary grow" onclick={newChat}>New chat</button>
+        <button class="ghost small" onclick={() => (selecting = true)} disabled={!chats.length} title="Select chats to delete">Select</button>
+      </div>
+    {/if}
     <div class="scroll grow">
       {#each chats as c (c.id)}
-        <button class="item" class:active={current?.chat.id === c.id} onclick={() => open(c.id)}>
-          <span class="t">{c.title}</span>
-          <span class="m faint">{c.model.split('/').pop()} · {when(c.updated_at)}</span>
-        </button>
+        <div class="itemwrap">
+          {#if selecting}
+            <label class="item pick" class:active={picked.includes(c.id)}>
+              <span class="row"><input type="checkbox" checked={picked.includes(c.id)} onchange={() => togglePick(c.id)} /><span class="t">{c.title}</span></span>
+              <span class="m faint">{c.model.split('/').pop()} · {when(c.updated_at)}</span>
+            </label>
+          {:else}
+            <button class="item" class:active={current?.chat.id === c.id} onclick={() => open(c.id)}>
+              <span class="t">{c.title}</span>
+              <span class="m faint">{c.model.split('/').pop()} · {when(c.updated_at)}</span>
+            </button>
+            <button class="ghost small del" onclick={() => askDelete([c.id])} title="Delete chat" aria-label="Delete chat {c.title}">🗑</button>
+          {/if}
+        </div>
       {:else}
         <p class="faint small">No chats yet.</p>
       {/each}
@@ -240,8 +334,14 @@
           <option value="">No preset</option>
           {#each presets as p}<option value={p.id}>{p.name}</option>{/each}
         </select>
+        {#if modelLoaded}
+          <button class="ghost" onclick={unloadModel} disabled={!!modelBusy || running} title={running ? 'Stop the reply first' : `Unload ${current.chat.model}: frees ${gb(modelLoaded.vram)} VRAM, ${gb(modelLoaded.ram)} RAM`}>⏏ {modelBusy === 'unload' ? 'Unloading…' : 'Unload'}</button>
+        {:else}
+          <button class="ghost" onclick={loadModel} disabled={!!modelBusy || !!loadingModel} title="Load {current.chat.model} now">▶ {modelBusy === 'load' ? 'Loading…' : 'Load'}</button>
+        {/if}
+        <button class="ghost" onclick={() => (showModelSettings = true)} title="Context, GPU layers, KV cache for {current.chat.model}">⚙ Model settings</button>
         <button class="ghost" class:accent={current.chat.system_prompt} onclick={() => ((systemDraft = current.chat.system_prompt), (showSystem = true))}>System prompt</button>
-        <button class="ghost" onclick={() => (confirmDelete = true)} title="Delete chat">🗑</button>
+        <button class="ghost" onclick={() => askDelete([current.chat.id])} disabled={running} title="Delete chat">🗑</button>
       </header>
 
       {#if loadingModel || status}
@@ -332,13 +432,23 @@
 {/if}
 
 {#if confirmDelete}
-  <Modal title="Delete this chat?" onclose={() => (confirmDelete = false)}>
-    <p>“{current.chat.title}” and its {current.messages.length} messages will be removed. The audit log keeps its tool-call entries.</p>
+  {@const n = confirmDelete.ids.length}
+  <Modal title={n > 1 ? `Delete ${n} chats?` : 'Delete this chat?'} onclose={() => (confirmDelete = null)}>
+    {#if n === 1}
+      <p>“{confirmDelete.titles[0]}” and its messages will be removed.</p>
+    {:else}
+      <ul class="dellist">{#each confirmDelete.titles.slice(0, 8) as t}<li>{t}</li>{/each}{#if n > 8}<li class="faint">…and {n - 8} more</li>{/if}</ul>
+    {/if}
+    <p class="faint small">This can't be undone. Replies in progress are stopped. The audit log keeps its tool-call entries.</p>
     {#snippet actions()}
-      <button onclick={() => (confirmDelete = false)}>Cancel</button>
-      <button class="danger" onclick={removeChat}>Delete chat</button>
+      <button onclick={() => (confirmDelete = null)}>Cancel</button>
+      <button class="danger" onclick={removeChats}>Delete {n > 1 ? `${n} chats` : 'chat'}</button>
     {/snippet}
   </Modal>
+{/if}
+
+{#if showModelSettings && current}
+  <ModelSettingsDialog model={current.chat.model} {modelInfo} {running} onclose={() => ((showModelSettings = false), checkVram())} />
 {/if}
 
 <style>
@@ -348,6 +458,14 @@
   .item.active { background: var(--bg-4); }
   .item .t { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .m { font-size: 11px; }
+  .item .row { width: 100%; gap: 6px; }
+  .item.pick { cursor: pointer; color: var(--text); border-radius: 6px; }
+  .itemwrap { position: relative; }
+  .itemwrap .del { position: absolute; top: 6px; right: 2px; opacity: 0; }
+  .itemwrap:hover .del, .itemwrap .del:focus-visible { opacity: 1; }
+  .itemwrap:hover .item:not(.pick) .t { padding-right: 26px; }
+  .selbar { gap: 4px; }
+  .dellist { margin: 0 0 8px; padding-left: 20px; }
   .conv { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   header { padding: 8px 14px; border-bottom: 1px solid var(--line); }
   .title { flex: 1; background: transparent; border-color: transparent; font-weight: 600; font-size: 15px; }

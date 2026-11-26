@@ -195,13 +195,15 @@ impl RepetitionDetector {
                 let covered = self.runs[p] + p;
                 // Tiny periods ("0, 0, 0", "- - -") need far more coverage, and a
                 // block of pure symbols ("=====", "} } }") never counts.
+                // (Cheap checks first: `need` is never below min_loop_units, so the
+                // distinct-unit count is only built for a run that could fire.)
+                if repeats < self.cfg.min_loop_repeats || covered < self.cfg.min_loop_units {
+                    continue;
+                }
                 let block = &self.units[n - p..];
                 let tiny = block.iter().collect::<std::collections::HashSet<_>>().len() <= 2;
                 let need = if tiny { self.cfg.min_loop_units * 3 } else { self.cfg.min_loop_units };
-                if repeats >= self.cfg.min_loop_repeats
-                    && covered >= need
-                    && self.unit_is_word[n - p..].iter().any(|w| *w)
-                {
+                if covered >= need && self.unit_is_word[n - p..].iter().any(|w| *w) {
                     let sample = self.unit_text[n - p..].join(" ");
                     self.runs[p] = 0;
                     return Some(RepetitionHit { kind: "loop", sample: shorten(&sample), count: repeats });

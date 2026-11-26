@@ -2,6 +2,7 @@
   // Sampling controls under the conversation. Moving a dial sets a per-chat
   // override (applies from the next message); ↺ falls back to preset/model value.
   import Dial from '../lib/Dial.svelte';
+  import ToolsMenu from './ToolsMenu.svelte';
 
   let { chat, presets = [], modelSettings, modelInfo, onoverrides } = $props();
   let more = $state(false);
@@ -33,7 +34,7 @@
 
   let thinkValues = $derived(modelInfo?.thinking?.values ?? (modelInfo?.capabilities?.includes('thinking') ? [false, true] : null));
   let thinkNow = $derived(chat?.overrides?.think ?? inherited('think')[0] ?? modelInfo?.thinking?.default ?? null);
-  let overriddenCount = $derived(Object.keys(chat?.overrides ?? {}).length);
+  let overriddenCount = $derived(Object.keys(chat?.overrides ?? {}).filter((k) => k !== 'tools').length);
 </script>
 
 {#if chat}
@@ -53,6 +54,7 @@
       {/if}
       <div class="grow"></div>
       {#if overriddenCount}<span class="tag accent" title="This chat overrides {overriddenCount} setting(s)">{overriddenCount} override{overriddenCount > 1 ? 's' : ''}</span>{/if}
+      <ToolsMenu {chat} {modelInfo} {onoverrides} />
       <button class="ghost small" onclick={() => (more = !more)}>{more ? 'Fewer' : 'More'} controls</button>
     </div>
     {#if more}

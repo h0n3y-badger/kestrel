@@ -32,6 +32,8 @@
     preset = v;
     proxyResult = '';
     if (v !== 'custom') s.web.proxy = v;
+    // The Tor presets tick "this proxy is Tor"; any other preset clears it.
+    if (v !== 'custom') s.web.tor = v.endsWith(':9050') || v.endsWith(':9150');
   }
 
   function toggle(id, on) {
@@ -64,6 +66,10 @@
     navigator.clipboard?.writeText(t);
     toast('Copied.');
   }
+
+  // Kestrel picks circuits by SOCKS user name, so it needs a plain socks5(h) URL.
+  let torSocks = $derived(/^socks5h?:\/\/[^@/]+$/i.test((s.web.proxy ?? '').trim().replace(/\/$/, '')));
+  let torOn = $derived(!!s.web.proxy && !!s.web.tor && torSocks);
 
   let bin = $derived(binary ?? '~/.local/bin/kestrel-search');
   let claudeCmd = $derived(`claude mcp add kestrel-search -- ${bin} mcp`);
@@ -110,6 +116,9 @@
       {/if}
       <button onclick={test} disabled={testing}>{testing ? 'Testing…' : 'Test'}</button>
     </div>
+    <label class="chk" class:off={!s.web.proxy}><input type="checkbox" bind:checked={s.web.tor} disabled={!s.web.proxy} /> This proxy is Tor</label>
+    <label class="chk indent" class:off={!torOn}><input type="checkbox" bind:checked={s.web.tor_new_circuit} disabled={!torOn} /> New Tor circuit when an engine shows a captcha <span class="faint small">— switch exit and ask that engine once more before skipping it</span></label>
+    {#if s.web.tor && s.web.proxy && !torSocks}<span class="tag warn">Circuits can only be picked through a SOCKS5 Tor port without a user name (socks5h://host:port), not an HTTP proxy.</span>{/if}
     {#if proxyResult}<span class="small" class:bad={proxyResult.startsWith('✗')}>{proxyResult}</span>{/if}
     {#if s.web.proxy}<span class="faint small">Over Tor or I2P expect slower searches, and more captchas from some engines. Raise the engine timeout if results come back empty.</span>{/if}
   </div>
@@ -155,6 +164,8 @@
   .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 22px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
   label.chk { flex-direction: row; align-items: center; gap: 7px; }
+  label.chk.off { opacity: .45; }
+  label.indent { margin-left: 22px; }
   .engines { gap: 4px; }
   .wrap { flex-wrap: wrap; gap: 6px 12px; }
   code, pre { padding: 4px 8px; background: var(--bg); border-radius: 5px; margin: 0; }

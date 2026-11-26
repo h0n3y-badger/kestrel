@@ -57,8 +57,10 @@ around that wall would mean defeating a bot check, which kestrel-search doesn't 
   names, and IPv6 forms that wrap a private IPv4 address. This is enforced in the
   DNS resolver and re-checked on every redirect, so a public name that resolves
   to 192.168.x is refused too. You can allow them in Settings → Web search.
-  With a `socks5h://` proxy, names are resolved by the proxy, so only literal
-  addresses and local names are checked.
+  With any proxy set, names are resolved by the proxy, so only literal
+  addresses and local names are checked (a public name that points at a private
+  address is then reached from the proxy's network: harmless through Tor, whose
+  exits refuse private addresses, but not through e.g. `ssh -D` to another LAN).
 - **Approval for URLs the model wrote.** By default `web_fetch` asks first
   unless the URL appeared in a search result, a fetched page's links, or one of
   your messages. A model steered by a malicious page could otherwise send data
@@ -89,6 +91,24 @@ Settings → Web search → Proxy has presets:
 **Test** makes one request to wikipedia.org through the proxy and shows the
 HTTP status and latency. Proxy variables from the environment are ignored, so
 searches behave the same however Kestrel was started.
+
+A proxy given by name (`http://localhost:8118`) works too; only the proxy's own
+name is exempt from the local-address check. Through a proxy the connect timeout
+is 30 s instead of 4 s, since it includes the proxy handshake (a Tor circuit).
+
+### Tor
+
+**This proxy is Tor** (ticked by the Tor presets) makes Kestrel pick its circuit
+with a SOCKS user name (`kestrel-<pid>-<n>`): Tor gives each user name its own
+circuit (`IsolateSOCKSAuth`, on by default), so no control port or cookie is
+needed and Kestrel's traffic doesn't share circuits with other apps. Needs a
+plain `socks5h://host:port` URL; the box has no effect on an HTTP proxy.
+
+**New Tor circuit when an engine shows a captcha** (only enabled while the Tor
+box is ticked; on by default): an engine that answers with a bot check or rate
+limit is asked once more on a new circuit (new exit address) before it is
+benched. Engines benched on the old exit get another chance too. Two searches
+hitting the same captcha at once switch circuits only once.
 
 ## MCP servers (Settings → MCP servers)
 

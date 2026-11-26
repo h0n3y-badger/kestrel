@@ -7,13 +7,17 @@ use kestrel_search::{Config, Search};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub struct WebSlot(Mutex<Option<(Config, Arc<Search>)>>);
+pub struct WebSlot {
+    slot: Mutex<Option<(Config, Arc<Search>)>>,
+    warmed: Mutex<Option<Instant>>,
+}
 
 impl WebSlot {
     pub fn get(&self, cfg: &Config) -> Result<Arc<Search>> {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.slot.lock().unwrap();
         if let Some((c, s)) = g.as_ref()
             && c == cfg
         {
@@ -21,7 +25,24 @@ impl WebSlot {
         }
         let s = Arc::new(Search::new(cfg.clone())?);
         *g = Some((cfg.clone(), s.clone()));
+        *self.warmed.lock().unwrap() = None;
         Ok(s)
+    }
+
+    /// At the start of a turn that may search: open connections to the engines in
+    /// the background (DNS + TCP + TLS, ~100 ms direct, seconds over Tor) while the
+    /// model is still reading the prompt. At most once a minute, since idle pooled
+    /// connections stay open for 90 s.
+    pub fn prewarm(&self, cfg: &Config) {
+        let Ok(s) = self.get(cfg) else { return };
+        {
+            let mut w = self.warmed.lock().unwrap();
+            if w.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            *w = Some(Instant::now());
+        }
+        tokio::spawn(async move { s.warm_up().await });
     }
 }
 

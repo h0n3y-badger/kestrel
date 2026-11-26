@@ -5,6 +5,7 @@ use crate::{Config, cache::Ttl, extract, net};
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::sync::RwLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,20 +35,25 @@ struct Full {
 }
 
 pub struct Fetcher {
-    client: reqwest::Client,
+    client: RwLock<reqwest::Client>,
     allow_private: bool,
     max_bytes: usize,
     cache: Ttl<Full>,
 }
 
 impl Fetcher {
-    pub fn new(cfg: &Config) -> Result<Self> {
+    pub fn new(cfg: &Config, circuit: u64) -> Result<Self> {
         Ok(Self {
-            client: net::fetch_client(cfg)?,
+            client: RwLock::new(net::fetch_client(cfg, circuit)?),
             allow_private: cfg.allow_private_fetch,
             max_bytes: cfg.fetch_max_bytes,
             cache: Ttl::new(32, Duration::from_secs(600)),
         })
+    }
+
+    /// Use another client from now on (a new Tor circuit). Cached pages stay.
+    pub fn set_client(&self, c: reqwest::Client) {
+        *self.client.write().unwrap() = c;
     }
 
     pub async fn fetch(&self, raw: &str, offset: usize, max_chars: usize, links: bool, query: Option<&str>) -> Result<Page> {
@@ -103,8 +109,8 @@ impl Fetcher {
     }
 
     async fn download(&self, u: url::Url, links: bool) -> Result<Full> {
-        let resp = self
-            .client
+        let client = self.client.read().unwrap().clone();
+        let resp = client
             .get(u.clone())
             .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5")
             .header("Accept-Language", "en-US,en;q=0.7")
@@ -147,7 +153,15 @@ impl Fetcher {
         let text = decode(&body, &ct);
         let is_html = kind.contains("html") || (kind.is_empty() && text.trim_start().starts_with('<'));
         if is_html {
-            let e = extract::extract(&text, Some(&final_url), links);
+            // Parsing a few MB of HTML takes tens of ms (and a hostile, deeply nested page
+            // far longer: html5ever is quadratic in nesting depth), so keep it off the
+            // async workers and give up on pages that take too long.
+            let base = final_url.clone();
+            let job = tokio::task::spawn_blocking(move || extract::extract(&text, Some(&base), links));
+            let e = match tokio::time::timeout(Duration::from_secs(5), job).await {
+                Ok(r) => r.map_err(|e| anyhow::anyhow!("reading {final_url} failed: {e}"))?,
+                Err(_) => bail!("{final_url} is too complex to read (HTML parsing took over 5 s)"),
+            };
             Ok(Full { url: final_url.to_string(), title: e.title, content_type: kind, text: e.text, links: e.links })
         } else {
             Ok(Full { url: final_url.to_string(), title: String::new(), content_type: kind, text, links: Vec::new() })

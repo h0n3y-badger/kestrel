@@ -6,7 +6,7 @@ use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, Too
 use crate::llamacpp::Manager;
 use crate::ollama::{ChatRequest, Message, Ollama, ShowResponse, ToolCall};
 use crate::sandbox;
-use crate::settings::{AppSettings, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling};
+use crate::settings::{AppSettings, ChatTools, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling, tool_allowed};
 use crate::store::Store;
 use crate::tools::{self, Gate, arg_bool, arg_i64, arg_str, policy::Policy};
 use anyhow::{Context, Result};
@@ -207,8 +207,11 @@ impl Engine {
         approver: &dyn Approver,
         cancel: CancellationToken,
     ) -> Result<TurnStats> {
-        let settings = self.app_settings()?;
+        let mut settings = self.app_settings()?;
         let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        // This chat's tool switches (from the chat screen) over the app settings.
+        let chat_tools = ChatTools::from_overrides(&chat.overrides);
+        chat_tools.apply(&mut settings);
         let eff = self.effective(chat_id)?;
         let ollama = Ollama::new(&settings.ollama_host);
         let policy = Policy::new(&settings.policy)?;
@@ -235,9 +238,15 @@ impl Engine {
         {
             sink.emit(chat_id, TurnEvent::Status { message: "Connecting MCP servers…".into() });
             self.mcp.sync(&settings.mcp_servers, policy.home()).await;
-            t.extend(self.mcp.definitions().await);
+            t.extend(self.mcp.definitions().await.into_iter().filter(|d| {
+                let name = d["function"]["name"].as_str().unwrap_or_default();
+                name.split_once("__").is_none_or(|(server, _)| chat_tools.mcp_on(server))
+            }));
         }
         let tools = tools.filter(|t| !t.is_empty());
+        if settings.tools_web && tools.is_some() {
+            self.web.prewarm(&settings.web);
+        }
         let seen_urls = {
             let msgs = self.store.messages(chat_id)?;
             let texts = msgs.iter().filter(|m| m.role == "user" || (m.role == "tool" && m.tool_name.as_deref() == Some("web_search"))).map(|m| m.content.as_str());
@@ -464,9 +473,12 @@ impl Engine {
                     finish(&mut stats, Some(id));
                     return Ok(stats);
                 }
-                let asks = self.needs_approval(&ctx, &name, &args).await;
+                let allowed = tool_allowed(&settings, &chat_tools, &name);
+                let asks = allowed && self.needs_approval(&ctx, &name, &args).await;
                 sink.emit(chat_id, TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: asks });
-                let (ok, decision, output) = if matches!(verdict, ToolCallVerdict::Duplicate) {
+                let (ok, decision, output) = if !allowed {
+                    (false, "refused".to_string(), format!("error: the tool {name} is turned off in this chat; answer without it"))
+                } else if matches!(verdict, ToolCallVerdict::Duplicate) {
                     (false, "refused".to_string(), "error: this exact call (same tool, same arguments) was already made in this reply; use its earlier result instead of repeating it".to_string())
                 } else {
                     let wait_start = tokio::time::Instant::now();

@@ -31,6 +31,7 @@ export const api = {
   chat: (id) => invoke('get_chat', { id }),
   updateChat: (chat) => invoke('update_chat', { chat }),
   deleteChat: (id) => invoke('delete_chat', { id }),
+  deleteChats: (ids) => invoke('delete_chats', { ids }),
   send: (chatId, text) => invoke('send_message', { chatId, text }),
   rewindAndSend: (chatId, fromMessageId, text) => invoke('rewind_and_send', { chatId, fromMessageId, text }),
   stop: (chatId) => invoke('stop_reply', { chatId }),

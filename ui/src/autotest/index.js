@@ -81,13 +81,78 @@ async function setSettings(patch) {
 
 // Approve or deny the next approval dialog, returning what it showed.
 async function answerApproval(approve) {
-  const modal = await until('approval dialog', () => $('.modal'), 120000);
+  // The approval dialog specifically: a real captcha pop-up from a live search can be open too.
+  const modal = await until('approval dialog', () => $$('.modal').find((m) => [...m.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Approve once')), 120000);
   const shown = { title: modal.querySelector('h3')?.textContent, path: modal.querySelector('.path')?.textContent, command: modal.querySelector('.cmd')?.textContent, diff: modal.querySelector('.diff')?.textContent, buttons: [...modal.querySelectorAll('footer button')].map((b) => b.textContent.trim()) };
-  click(approve ? 'Approve once' : 'Deny');
+  click([...modal.querySelectorAll('button')].find((b) => b.textContent.trim() === (approve ? 'Approve once' : 'Deny')));
   return shown;
 }
 
 const scenarios = {
+  // Chat-screen controls: unload/load button, model settings dialog, per-chat
+  // tool switches (and the engine refusing a turned-off tool), chat deletion.
+  async chatctl() {
+    await newChat();
+    const chatId = (await invoke('list_chats'))[0].id;
+    await until('Unload button', () => btn('⏏'), 60000);
+    click('⏏');
+    await until('model unloaded', async () => !(await invoke('running_models')).some((r) => r.name === MODEL), 30000);
+    await until('Load button', () => btn('▶'));
+    await check('Unload frees the model and offers Load', true);
+    click('▶');
+    await until('model loaded again', async () => (await invoke('running_models')).some((r) => r.name === MODEL), 120000);
+    await until('Unload button back', () => btn('⏏'));
+    await check('Load button loads the model', true);
+
+    click('⚙ Model settings');
+    const dlg = await until('model settings dialog', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent.startsWith('Model settings')));
+    const kv = [...dlg.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === 'q8_0'));
+    const kvBefore = kv.value;
+    fill(kv, 'q8_0');
+    await sleep(300);
+    click([...dlg.querySelectorAll('footer button')].find((b) => b.textContent.trim() === 'Save'));
+    await until('dialog closed', () => !$$('.modal').some((m) => m.querySelector('h3')?.textContent.startsWith('Model settings')));
+    const ms = (await invoke('list_models')).find((m) => m.name === MODEL)?.settings;
+    await check('model settings dialog saves per-model settings', ms?.kv_type === 'q8_0', JSON.stringify(ms?.kv_type));
+    await invoke('save_model_settings', { name: MODEL, settings: { ...ms, kv_type: kvBefore || null } });
+
+    click('🛠 Tools');
+    const menu = await until('tools menu', () => $('.tools .menu'));
+    const web = [...menu.querySelectorAll('label')].find((l) => l.textContent.includes('Web search')).querySelector('input');
+    await check('web search on by default', web.checked);
+    click(web);
+    await until('override saved', async () => (await invoke('get_chat', { id: chatId })).chat.overrides?.tools?.web === false);
+    await check('turning a tool off is stored on this chat only', btn('🛠 Tools').textContent.includes('5/6'), btn('🛠 Tools').textContent.trim());
+    document.body.click();
+    await sleep(200);
+    await send('Use the web_search tool to look up the current Linux kernel version, then answer in one line.');
+    const msgs = (await invoke('get_chat', { id: chatId })).messages;
+    const webCalls = msgs.filter((m) => m.role === 'tool' && /^web_/.test(m.tool_name ?? ''));
+    await check('turned-off web tool is never run', webCalls.every((m) => m.meta?.decision === 'refused'), JSON.stringify(webCalls.map((m) => m.meta?.decision)));
+    const other = await invoke('create_chat', { model: MODEL });
+    await check('other chats keep the app default', !(await invoke('get_chat', { id: other.id })).chat.overrides?.tools);
+
+    // Hover delete on one chat, then select mode for the rest.
+    await invoke('create_chat', { model: MODEL });
+    click('Chat');
+    await tab('Models');
+    await tab('Chat');
+    const n0 = (await invoke('list_chats')).length;
+    click($$('.itemwrap .del')[0]);
+    let modal = await until('delete dialog', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent === 'Delete this chat?'));
+    click([...modal.querySelectorAll('footer button')].find((b) => b.textContent.trim() === 'Delete chat'));
+    await until('one chat gone', async () => (await invoke('list_chats')).length === n0 - 1);
+    await check('per-chat delete button removes that chat', true);
+    click('Select');
+    click(await until('All', () => btn('All')));
+    click(await until('Delete N', () => $$('.selbar button.danger').find((b) => !b.disabled)));
+    modal = await until('bulk delete dialog', () => $$('.modal').find((m) => /^Delete \d+ chats\?$/.test(m.querySelector('h3')?.textContent ?? '')));
+    click([...modal.querySelectorAll('footer button')].find((b) => b.textContent.trim().startsWith('Delete')));
+    await until('all chats gone', async () => (await invoke('list_chats')).length === 0);
+    const empty = await until('empty view', () => $('.empty h2')?.textContent === 'No chat open', 5000).catch(() => false);
+    await check('select mode deletes all chats', empty);
+  },
+
   // Web search settings, proxy test, MCP servers tab (bundled kestrel-search over
   // stdio), the captcha pop-up, and one real web_search + web_fetch by the model.
   async web() {
@@ -97,8 +162,20 @@ const scenarios = {
     const on = $$('label.chk').filter((l) => /DuckDuckGo|Bing|Wikipedia/.test(l.textContent)).map((l) => l.querySelector('input').checked);
     await check('default engines ticked', on.length === 3 && on.every(Boolean), JSON.stringify(on));
     const sel = $$('select').find((x) => [...x.options].some((o) => o.textContent.startsWith('Tor (tor daemon')));
+    const box = (t) => $$('label.chk').find((l) => l.textContent.includes(t))?.querySelector('input');
+    const torState = () => JSON.stringify([box('This proxy is Tor')?.checked, box('This proxy is Tor')?.disabled, box('New Tor circuit')?.disabled]);
+    await check('no proxy: Tor options greyed out', torState() === '[false,true,true]', torState());
+    fill(sel, 'http://127.0.0.1:4444');
+    await sleep(200);
+    await check('HTTP proxy: not Tor, new-circuit greyed out', torState() === '[false,false,true]', torState());
     fill(sel, 'socks5h://127.0.0.1:9050');
     await sleep(200);
+    await check('Tor preset ticks "is Tor" and enables new circuit', torState() === '[true,false,false]' && box('New Tor circuit').checked, torState());
+    click(box('This proxy is Tor'));
+    await sleep(100);
+    await check('unticking Tor greys new-circuit out again', torState() === '[false,false,true]', torState());
+    click(box('This proxy is Tor'));
+    await sleep(100);
     click('Test');
     const res = await until('proxy test result', () => $$('span.small').find((x) => /^[✓✗]/.test(x.textContent))?.textContent, 40000);
     await check('proxy test reports a result', /^✓ .*HTTP \d+ in \d+ ms/.test(res) || /^✗/.test(res), res);

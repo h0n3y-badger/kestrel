@@ -69,7 +69,7 @@ impl AppState {
                 return Ok(h.clone());
             }
         }
-        let g = gguf::read(&m.path).map_err(|e| format!("{e:#}"))?;
+        let g = gguf::read_cached(&m.path).map_err(|e| format!("{e:#}"))?;
         let geometry = Geometry::from_gguf(&g).ok_or("could not read the model's layer geometry")?;
         let mut defaults = HashMap::new();
         // Sampling recommendations some GGUFs carry (general.sampling.*), then
@@ -99,10 +99,8 @@ impl AppState {
     /// Memory this model could use right now: (VRAM free incl. what it holds,
     /// minus headroom; GPU total; GPU name; RAM free incl. what it holds).
     fn free_for(&self, name: &str) -> (u64, u64, String, u64) {
-        let snap = self.sysmon.snapshot();
-        let gpu = snap.gpus.first();
-        let (used, total, gname) = gpu.map(|g| (g.used, g.total, g.name.clone())).unwrap_or((0, 0, String::new()));
-        let (own_gpu, own_ram) = self
+        let base = self.free_base();
+        let own = self
             .engine
             .llama
             .mgr
@@ -113,9 +111,31 @@ impl AppState {
                 (g.unwrap_or(0), r)
             })
             .unwrap_or((0, 0));
-        let headroom = self.settings().vram_headroom_mib * 1024 * 1024;
-        let vram_free = (total + own_gpu).saturating_sub(used).saturating_sub(headroom);
-        (vram_free, total, gname, sysmon::ram_available() + own_ram)
+        base.for_model(own)
+    }
+
+    /// The parts of `free_for` that don't depend on the model (one snapshot).
+    fn free_base(&self) -> FreeBase {
+        let snap = self.sysmon.snapshot();
+        let gpu = snap.gpus.first();
+        let (used, total, gname) = gpu.map(|g| (g.used, g.total, g.name.clone())).unwrap_or((0, 0, String::new()));
+        FreeBase { used, total, gname, headroom: self.settings().vram_headroom_mib * 1024 * 1024, ram_avail: sysmon::ram_available() }
+    }
+}
+
+struct FreeBase {
+    used: u64,
+    total: u64,
+    gname: String,
+    headroom: u64,
+    ram_avail: u64,
+}
+
+impl FreeBase {
+    /// `own` = (GPU, RAM) bytes the model already holds.
+    fn for_model(&self, own: (u64, u64)) -> (u64, u64, String, u64) {
+        let vram_free = (self.total + own.0).saturating_sub(self.used).saturating_sub(self.headroom);
+        (vram_free, self.total, self.gname.clone(), self.ram_avail + own.1)
     }
 }
 
@@ -258,8 +278,13 @@ async fn list_models(st: State<'_, AppState>) -> CmdResult<Vec<ModelRow>> {
     }
 }
 
+fn ollama_manifests(s: &AppSettings) -> Option<disk::Manifests> {
+    let store = if s.ollama_store.trim().is_empty() { kestrel_core::library::default_ollama_store() } else { Some(PathBuf::from(s.ollama_store.trim())) };
+    store.and_then(|d| disk::read_manifests(&d).ok())
+}
+
 /// What deleting a llama.cpp-backend model frees.
-fn llama_disk(s: &AppSettings, m: &LocalModel, all: &[LocalModel]) -> DiskUsage {
+fn llama_disk(manifests: Option<&disk::Manifests>, m: &LocalModel, all: &[LocalModel]) -> DiskUsage {
     match m.source.as_str() {
         "kestrel" => {
             let mut freed = m.size;
@@ -274,9 +299,8 @@ fn llama_disk(s: &AppSettings, m: &LocalModel, all: &[LocalModel]) -> DiskUsage 
         }
         "ollama" => {
             let name = m.id.trim_start_matches("ollama/");
-            let store = if s.ollama_store.trim().is_empty() { kestrel_core::library::default_ollama_store() } else { Some(PathBuf::from(s.ollama_store.trim())) };
-            store
-                .and_then(|d| disk::usage(&d, name).ok())
+            manifests
+                .and_then(|all| disk::usage_in(all, name))
                 .map(|mut u| {
                     u.model = m.id.clone();
                     u
@@ -291,13 +315,17 @@ async fn list_models_llama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
     let s = st.settings();
     let models = backend::local_models(&s);
     let loaded = loaded_llama(st);
+    // Once per listing, not per model: a sysmon snapshot and the Ollama manifests.
+    let free = st.free_base();
+    let manifests = models.iter().any(|m| m.source == "ollama").then(|| ollama_manifests(&s)).flatten();
     let mut rows = Vec::new();
     for m in &models {
         let h = st.header(m).ok();
         let settings = st.engine.model_settings(&m.id).unwrap_or_default();
         let mut fit = (None, 0, 0);
         if let Some(h) = &h {
-            let (vram_free, gpu_total, gpu_name, ram_free) = st.free_for(&m.id);
+            let own = loaded.iter().find(|l| l.name == m.id).map(|l| (l.vram, l.ram)).unwrap_or((0, 0));
+            let (vram_free, gpu_total, gpu_name, ram_free) = free.for_model(own);
             if let Ok(p) = backend::memory_plan(PlanInputs {
                 settings: &s,
                 model_settings: &settings,
@@ -328,7 +356,7 @@ async fn list_models_llama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
                 },
             },
             running: loaded.iter().find(|l| l.name == m.id).cloned(),
-            disk: Some(llama_disk(&s, m, &models)),
+            disk: Some(llama_disk(manifests.as_ref(), m, &models)),
             settings,
             source: m.source.clone(),
             path: Some(m.path.display().to_string()),
@@ -352,10 +380,11 @@ async fn list_models_ollama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
             models_dir = s.weights_path().and_then(|p| disk::models_dir_from_blob(&p));
         }
     }
+    let manifests = models_dir.as_ref().and_then(|d| disk::read_manifests(d).ok());
     let mut rows = Vec::new();
     for e in tags {
         let running = ps.iter().find(|p| p.name == e.name).cloned().map(loaded_from_ollama);
-        let disk = models_dir.as_ref().and_then(|d| disk::usage(d, &e.name).ok());
+        let disk = manifests.as_ref().and_then(|all| disk::usage_in(all, &e.name));
         let settings = st.engine.model_settings(&e.name).unwrap_or_default();
         rows.push(ModelRow { entry: e, running, disk, settings, source: "ollama-api".into(), path: None, has_mmproj: false, fit: None, fit_vram: 0, fit_ram: 0 });
     }
@@ -712,7 +741,8 @@ async fn delete_preview(st: State<'_, AppState>, name: String) -> CmdResult<Dele
         let s = st.settings();
         let all = backend::local_models(&s);
         let m = all.iter().find(|m| m.id == name).ok_or("model not found")?;
-        let usage = llama_disk(&s, m, &all);
+        let manifests = (m.source == "ollama").then(|| ollama_manifests(&s)).flatten();
+        let usage = llama_disk(manifests.as_ref(), m, &all);
         let mut files: Vec<String> = m.parts.iter().map(|p| p.display().to_string()).collect();
         if m.source == "kestrel" && usage.freed_bytes > m.size {
             files.extend(m.mmproj.iter().map(|p| p.display().to_string()));
@@ -738,7 +768,7 @@ async fn delete_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
         let m = all.iter().find(|m| m.id == name).ok_or("model not found")?.clone();
         match m.source.as_str() {
             "kestrel" => {
-                let usage = llama_disk(&s, &m, &all);
+                let usage = llama_disk(None, &m, &all); // "kestrel": no manifests needed
                 let root = backend::models_dir(&s);
                 for p in &m.parts {
                     std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -796,7 +826,7 @@ fn import_gguf(st: State<AppState>, path: String) -> CmdResult<String> {
 }
 
 /// The last lines a model's llama-server printed.
-#[tauri::command]
+#[tauri::command(async)]
 fn server_log(st: State<AppState>, name: String) -> Vec<String> {
     st.engine.llama.mgr.get(&name).map(|s| s.log_tail(400)).unwrap_or_default()
 }
@@ -904,6 +934,20 @@ fn delete_chat(st: State<AppState>, id: i64) -> CmdResult<()> {
         t.cancel();
     }
     st.store.delete_chat(id).map_err(err)
+}
+
+/// Delete several chats (the chat list's select mode). Stops their replies first.
+#[tauri::command]
+fn delete_chats(st: State<AppState>, ids: Vec<i64>) -> CmdResult<usize> {
+    let mut n = 0;
+    for id in ids {
+        if let Some(t) = st.running.lock().unwrap().remove(&id) {
+            t.cancel();
+        }
+        st.store.delete_chat(id).map_err(err)?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 fn spawn_turn(app: AppHandle, chat_id: i64, text: Option<String>) -> CmdResult<()> {
@@ -1038,7 +1082,7 @@ fn list_downloads(st: State<AppState>) -> Vec<Download> {
     st.downloads.list()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn system_snapshot(st: State<AppState>) -> Snapshot {
     st.sysmon.snapshot()
 }
@@ -1204,7 +1248,7 @@ fn main() {
             running_models, delete_preview, delete_model, preload_model, import_gguf, server_log,
             answer_now, backend_status,
             list_presets, save_preset, delete_preset,
-            list_chats, create_chat, get_chat, update_chat, delete_chat,
+            list_chats, create_chat, get_chat, update_chat, delete_chat, delete_chats,
             send_message, rewind_and_send, stop_reply, resolve_approval,
             list_notes, save_note, delete_note, list_audit,
             search_library, library_tags, search_hf, hf_quants,

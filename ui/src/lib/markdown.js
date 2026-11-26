@@ -26,9 +26,33 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   }
 });
 
+// Rendered + sanitized HTML per top-level block (paragraph, list, code block…),
+// keyed by its source. While a reply streams in, only the block being written
+// is rendered again; finished blocks (and their highlighted code) are reused, and
+// re-showing a chat's history costs lookups. Per token this was a full
+// parse + highlightAuto + sanitize of the whole reply: ~20x more main-thread time
+// over a 4 KB reply, growing quadratically. The output is the same as a full render.
+const blocks = new Map();
+const PURIFY = { FORBID_TAGS: ['img', 'style', 'form', 'input', 'iframe'], FORBID_ATTR: ['style'] };
+
 export function renderMarkdown(src) {
-  const html = marked.parse(src ?? '');
-  return DOMPurify.sanitize(html, { FORBID_TAGS: ['img', 'style', 'form', 'input', 'iframe'], FORBID_ATTR: ['style'] });
+  const tokens = marked.lexer(src ?? '');
+  // Reference-style links resolve against definitions anywhere in the text.
+  const nlinks = Object.keys(tokens.links ?? {}).length;
+  let out = '';
+  for (const t of tokens) {
+    const key = `${nlinks}\u0001${t.raw}`;
+    let html = blocks.get(key);
+    if (html === undefined) {
+      const one = [t];
+      one.links = tokens.links;
+      html = DOMPurify.sanitize(marked.parser(one), PURIFY);
+      if (blocks.size >= 3000) blocks.delete(blocks.keys().next().value);
+      blocks.set(key, html);
+    }
+    out += html;
+  }
+  return out;
 }
 
 /** Unified diff → lines with a kind for colouring. */

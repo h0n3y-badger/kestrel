@@ -7,28 +7,51 @@ use std::time::Duration;
 
 use crate::Config;
 
-fn base(cfg: &Config) -> Result<reqwest::ClientBuilder> {
+fn base(cfg: &Config, circuit: u64) -> Result<reqwest::ClientBuilder> {
     let ua = if cfg.user_agent.is_empty() { crate::DEFAULT_UA } else { cfg.user_agent.as_str() };
     let mut b = reqwest::Client::builder()
         .user_agent(ua)
-        .connect_timeout(Duration::from_secs(4))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .no_proxy();
     if !cfg.proxy.is_empty() {
-        b = b.proxy(reqwest::Proxy::all(&cfg.proxy)?);
+        // Through a proxy the "connect" includes the proxy handshake (for Tor: picking
+        // a circuit and the exit opening the connection), often over 4 s. The
+        // per-request timeouts still bound it.
+        b = b.connect_timeout(Duration::from_secs(30));
+        b = b.proxy(reqwest::Proxy::all(proxy_url(cfg, circuit))?);
+    } else {
+        b = b.connect_timeout(Duration::from_secs(4));
     }
     Ok(b)
 }
 
+/// Can Kestrel pick Tor circuits through this proxy? Needs a SOCKS5 Tor port
+/// without its own credentials (Tor isolates circuits by SOCKS user name).
+pub fn tor_circuits(cfg: &Config) -> bool {
+    cfg.tor && reqwest::Url::parse(&cfg.proxy).is_ok_and(|u| matches!(u.scheme(), "socks5" | "socks5h") && u.username().is_empty())
+}
+
+/// The proxy URL, with the SOCKS user name that selects circuit `circuit` when
+/// it is a Tor port.
+fn proxy_url(cfg: &Config, circuit: u64) -> String {
+    if !tor_circuits(cfg) {
+        return cfg.proxy.clone();
+    }
+    let mut u = reqwest::Url::parse(&cfg.proxy).expect("checked by tor_circuits");
+    let _ = u.set_username(&format!("kestrel-{}-{circuit}", std::process::id()));
+    let _ = u.set_password(Some("x"));
+    u.to_string()
+}
+
 /// Client for the search engines (fixed public hosts).
-pub fn search_client(cfg: &Config) -> Result<reqwest::Client> {
-    Ok(base(cfg)?.redirect(reqwest::redirect::Policy::limited(3)).build()?)
+pub fn search_client(cfg: &Config, circuit: u64) -> Result<reqwest::Client> {
+    Ok(base(cfg, circuit)?.redirect(reqwest::redirect::Policy::limited(3)).build()?)
 }
 
 /// Client for arbitrary pages: public addresses only (unless allowed), every
 /// redirect re-checked, at most 6 redirects, http(s) only.
-pub fn fetch_client(cfg: &Config) -> Result<reqwest::Client> {
+pub fn fetch_client(cfg: &Config, circuit: u64) -> Result<reqwest::Client> {
     let allow_private = cfg.allow_private_fetch;
     let policy = reqwest::redirect::Policy::custom(move |a| {
         if a.previous().len() >= 6 {
@@ -39,9 +62,12 @@ pub fn fetch_client(cfg: &Config) -> Result<reqwest::Client> {
             Err(e) => a.error(e),
         }
     });
-    let mut b = base(cfg)?.redirect(policy).timeout(Duration::from_millis(cfg.fetch_timeout_ms));
+    let mut b = base(cfg, circuit)?.redirect(policy).timeout(Duration::from_millis(cfg.fetch_timeout_ms));
     if !allow_private {
-        b = b.dns_resolver(Arc::new(PublicOnly));
+        // The proxy itself is usually local (Tor, i2pd, ssh -D); its host name must
+        // still resolve even though it is not a public address.
+        let proxy_host = reqwest::Url::parse(&cfg.proxy).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()));
+        b = b.dns_resolver(Arc::new(PublicOnly { proxy_host }));
     }
     Ok(b.build()?)
 }
@@ -49,7 +75,7 @@ pub fn fetch_client(cfg: &Config) -> Result<reqwest::Client> {
 /// Try a proxy: one small request through it. Returns (HTTP status, ms).
 pub async fn test_proxy(proxy: &str) -> Result<(u16, u64)> {
     let cfg = Config { proxy: proxy.to_string(), ..Config::default() };
-    let c = base(&cfg)?.timeout(Duration::from_secs(20)).build()?;
+    let c = base(&cfg, 0)?.timeout(Duration::from_secs(20)).build()?;
     let t = std::time::Instant::now();
     let r = c.head("https://www.wikipedia.org/").send().await.map_err(|e| {
         let mut m = format!("{e}");
@@ -89,13 +115,19 @@ pub fn check_url(u: &url::Url, allow_private: bool) -> std::result::Result<(), S
     if is_public(ip) { Ok(()) } else { Err(format!("{ip} is not a public address; fetching local addresses is turned off")) }
 }
 
-struct PublicOnly;
+struct PublicOnly {
+    proxy_host: Option<String>,
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let is_proxy = self.proxy_host.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(host.trim_end_matches('.')));
         Box::pin(async move {
             let all: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if is_proxy {
+                return Ok(Box::new(all.into_iter()) as reqwest::dns::Addrs);
+            }
             let ok: Vec<SocketAddr> = all.iter().copied().filter(|a| is_public(a.ip())).collect();
             if ok.is_empty() {
                 let msg = if all.is_empty() {

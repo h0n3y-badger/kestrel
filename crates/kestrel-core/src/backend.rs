@@ -74,7 +74,7 @@ pub fn load_spec(s: &AppSettings, ms: &ModelSettings, m: &LocalModel) -> LoadSpe
 
 /// A bundled template when the GGUF has none but its architecture needs one.
 fn missing_template_fallback(m: &LocalModel) -> Option<String> {
-    let g = gguf::read(&m.path).ok()?;
+    let g = gguf::read_cached(&m.path).ok()?;
     if !g.chat_template().is_empty() {
         return None;
     }
@@ -87,13 +87,9 @@ fn shell_words(s: &str) -> Vec<String> {
 
 /// What the model's chat template supports ("tools", "thinking").
 pub fn llama_capabilities(m: &LocalModel) -> Vec<String> {
-    let Ok(mut g) = gguf::read(&m.path) else { return Vec::new() };
-    if g.chat_template().is_empty() {
-        if let Some(t) = llamacpp::fallback_template(g.arch()) {
-            g.meta.insert("tokenizer.chat_template".into(), serde_json::json!(t));
-        }
-    }
-    g.capabilities()
+    let Ok(g) = gguf::read_cached(&m.path) else { return Vec::new() };
+    let t = Some(g.chat_template()).filter(|t| !t.is_empty()).or_else(|| llamacpp::fallback_template(g.arch())).unwrap_or("");
+    g.capabilities_with(t)
 }
 
 pub struct LlamaCpp {
