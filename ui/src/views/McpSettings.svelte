@@ -237,11 +237,11 @@
   .name { width: 180px; font-weight: 600; }
   .seg { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .seg button { border: none; border-radius: 0; background: var(--bg); padding: 4px 10px; }
-  .seg button.on { background: var(--accent); color: #fff; }
+  .seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
   code { padding: 1px 5px; background: var(--bg); border-radius: 4px; }
   pre { white-space: pre-wrap; font-size: 12px; background: var(--bg); padding: 6px 8px; border-radius: 5px; margin: 0; max-height: 220px; overflow: auto; }
-  pre.err { color: var(--bad, #e66); }
-  .ok { color: var(--ok, #6c6); }
+  pre.err { color: var(--bad); }
+  .ok { color: var(--ok); }
   .tools { gap: 4px; padding: 6px 0 0 4px; }
   .desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 520px; }
   textarea { width: 100%; }

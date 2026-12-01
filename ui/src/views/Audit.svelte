@@ -68,5 +68,5 @@
   tr:not(.detail):hover { background: var(--bg-2); }
   .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nowrap { white-space: nowrap; font-size: 12px; }
-  pre { white-space: pre-wrap; word-break: break-word; background: #0f0e12; padding: 8px; border-radius: 6px; max-height: 320px; overflow: auto; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--bg-deep); padding: 8px; border-radius: 6px; max-height: 320px; overflow: auto; }
 </style>

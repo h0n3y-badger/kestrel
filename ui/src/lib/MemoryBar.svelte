@@ -73,11 +73,11 @@
   .meter { display: grid; grid-template-columns: 44px 1fr 170px; align-items: center; gap: 10px; }
   .lbl { color: var(--text-3); font-weight: 600; font-size: 12px; letter-spacing: .04em; }
   .val { font-size: 12px; color: var(--text-2); text-align: right; font-variant-numeric: tabular-nums; }
-  .bar { position: relative; height: 14px; background: var(--bg-4); border-radius: 5px; display: flex; }
+  .bar { position: relative; height: 10px; background: var(--bg-4); border-radius: 5px; display: flex; }
   .seg { height: 100%; }
   .seg:first-child { border-radius: 5px 0 0 5px; }
   .weights { background: var(--accent); }
-  .kv { background: var(--info); }
+  .kv { background: var(--interactive-text); }
   .compute { background: var(--think); }
   .avail { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); border-radius: 1px; }
   .actual { position: absolute; top: -6px; width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 6px solid var(--ok); margin-left: -5px; }
@@ -86,9 +86,9 @@
   .legend .availkey { width: 2px; background: var(--text); }
   .legend .actualkey { background: var(--ok); }
   .summary { padding: 8px 10px; border-radius: 6px; line-height: 1.45; font-size: 13px; }
-  .summary.ok { background: #1d2f24; color: #a8dcb5; }
-  .summary.warn { background: #3a3020; color: #f0d9a0; border: 1px solid #6b5a2b; }
-  .summary.bad { background: #3a1f1f; color: #f2b0b0; border: 1px solid #6b2b2b; }
+  .summary.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-line); }
+  .summary.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-line); }
+  .summary.bad { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad-line); }
   .cmdtoggle { align-self: flex-start; }
   .cmd { margin: 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; user-select: text; }
 </style>

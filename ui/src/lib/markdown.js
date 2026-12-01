@@ -13,7 +13,9 @@ const marked = new Marked({
       const html = language
         ? hljs.highlight(text, { language, ignoreIllegals: true }).value
         : hljs.highlightAuto(text).value;
-      return `<pre><code class="hljs">${html}</code></pre>`;
+      // Header with the language and a copy button (handled by the chat view).
+      // Only a language highlight.js knows goes into the markup.
+      return `<div class="codeblock"><div class="codehead"><span>${language ?? 'text'}</span><button type="button" class="codecopy">Copy</button></div><pre><code class="hljs">${html}</code></pre></div>`;
     },
   },
 });

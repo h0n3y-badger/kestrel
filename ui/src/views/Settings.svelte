@@ -5,7 +5,9 @@
   import WebSettings from './WebSettings.svelte';
   import McpSettings from './McpSettings.svelte';
 
-  const TABS = [['general', 'General'], ['web', 'Web search'], ['mcp', 'MCP servers']];
+  import Icon from '../lib/Icon.svelte';
+
+  const TABS = [['general', 'General', 'settings'], ['web', 'Web search', 'globe'], ['mcp', 'MCP servers', 'plug']];
 
   let s = $state(null);
   let saved = $state('');
@@ -48,10 +50,18 @@
 
 {#if s}
   <div class="settings scroll">
+    <div class="layout">
+      <nav class="tabs col">
+        <h2>Settings</h2>
+        {#each TABS as [id, label, icon]}
+          <button class="tab" class:on={(app.settingsTab ?? 'general') === id} onclick={() => (app.settingsTab = id)}><Icon name={icon} size={16} />{label}</button>
+        {/each}
+      </nav>
     <div class="inner col">
-      <div class="row"><h2 class="grow">Settings</h2><button class="primary" onclick={save} disabled={!dirty}>Save</button></div>
-      <div class="row seg tabs">
-        {#each TABS as [id, label]}<button class:on={(app.settingsTab ?? 'general') === id} onclick={() => (app.settingsTab = id)}>{label}</button>{/each}
+      <div class="row head">
+        <h3 class="grow">{TABS.find((t) => t[0] === (app.settingsTab ?? 'general'))?.[1]}</h3>
+        {#if dirty}<span class="faint small">Unsaved changes</span>{/if}
+        <button class="primary" onclick={save} disabled={!dirty}>Save</button>
       </div>
 
       {#if app.settingsTab === 'web'}
@@ -181,13 +191,21 @@
       </div>
       {/if}
     </div>
+    </div>
   </div>
 {/if}
 
 <style>
   .settings { height: 100%; }
-  .inner { max-width: 960px; margin: 0 auto; padding: 18px 22px 50px; gap: 14px; }
-  h2 { margin: 0; }
+  .layout { display: flex; gap: 28px; max-width: 1180px; margin: 0 auto; padding: 22px 26px 50px; align-items: flex-start; }
+  .tabs { width: 200px; flex: none; gap: 2px; position: sticky; top: 0; }
+  .tabs h2 { margin: 2px 10px 14px; font-size: 20px; }
+  .tab { display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: none; color: var(--text-2); padding: 7px 10px; border-radius: var(--radius-lg); }
+  .tab:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
+  .tab.on { background: var(--bg-3); color: var(--text); }
+  .inner { flex: 1; min-width: 0; gap: 14px; }
+  .head { min-height: 38px; }
+  .head h3 { margin: 0; font-size: 17px; }
   .pad { padding: 14px 16px; gap: 10px; }
   .sub { border-top: 1px solid var(--line); padding-top: 10px; gap: 6px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 22px; }
@@ -199,7 +217,7 @@
   code { padding: 4px 8px; background: var(--bg); border-radius: 5px; }
   .seg { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: flex-start; }
   .seg button { border: none; border-radius: 0; background: var(--bg); }
-  .seg button.on { background: var(--accent); color: #fff; }
+  .seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
   .tabs { align-self: flex-start; }
   .status { line-height: 1.9; }
   .status code { padding: 1px 5px; }

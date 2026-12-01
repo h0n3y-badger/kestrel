@@ -1,60 +1,151 @@
 <script>
-  import { onMount, tick } from 'svelte';
+  // Chat screen, Open WebUI layout: model picker + model buttons in the navbar,
+  // assistant turns with an avatar and per-answer actions, user messages as
+  // right-hand bubbles, and a rounded composer (centred while the chat is empty).
+  // Preset, system prompt and sampling live in the Controls panel on the right.
+  import { onMount, tick, untrack } from 'svelte';
   import { api, listen } from '../lib/api.js';
-  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama, savePref } from '../lib/state.svelte.js';
+  import { chatStore, loadChats, askDelete } from '../lib/chats.svelte.js';
   import { itemsFromMessages, applyEvent } from '../lib/transcript.js';
   import { renderMarkdown } from '../lib/markdown.js';
-  import { when, gb } from '../lib/format.js';
+  import { inherited } from '../lib/overrides.js';
+  import { gb } from '../lib/format.js';
+  import Icon from '../lib/Icon.svelte';
+  import ModelPicker from '../lib/ModelPicker.svelte';
   import ThinkingPanel from '../lib/ThinkingPanel.svelte';
   import ToolCard from '../lib/ToolCard.svelte';
-  import Modal from '../lib/Modal.svelte';
-  import DialBar from './DialBar.svelte';
+  import ControlsPanel from './ControlsPanel.svelte';
+  import ToolsMenu from './ToolsMenu.svelte';
   import ModelSettingsDialog from './ModelSettingsDialog.svelte';
 
-  let chats = $state([]);
-  let current = $state(null); // ChatView from the backend
+  let current = $state(null); // ChatView from the backend, or a draft (chat.id null)
   let modelInfo = $state(null);
   let presets = $state([]);
   let live = $state([]); // items of the reply being generated
   let running = $state(false);
   let input = $state('');
   let editing = $state(null); // {id, text}
-  let showSystem = $state(false);
-  let systemDraft = $state('');
-  let confirmDelete = $state(null); // {ids, titles}
-  let selecting = $state(false); // chat list select mode
-  let picked = $state([]); // chat ids ticked in select mode
   let showModelSettings = $state(false);
   let modelBusy = $state('');
-  let modelLoaded = $derived(current ? app.running.find((r) => r.name === current.chat.model) : null);
   let vram = $state(null);
   let loadingModel = $state('');
   let status = $state(''); // transient "Loading model…" from the backend
-  let thinkingNow = $derived(running && live.some((i) => i.kind === 'thinking' && !i.done));
+  let copied = $state(''); // key of the item whose copy button shows a tick
   let scroller = $state();
+  let composer = $state();
   let stickToBottom = true;
+  let seenNonce = -1;
 
+  let isDraft = $derived(current != null && current.chat.id == null);
+  let modelLoaded = $derived(current ? app.running.find((r) => r.name === current.chat.model) : null);
+  let thinkingNow = $derived(running && live.some((i) => i.kind === 'thinking' && !i.done));
   let stored = $derived(current ? itemsFromMessages(current.messages) : []);
   let lastUser = $derived(stored.findLast((i) => i.kind === 'user'));
+  let canRegen = $derived(!running && !!lastUser && stored.length > 0 && stored[stored.length - 1].kind !== 'user');
   let hideThinking = $derived(app.settings?.hide_thinking ?? false);
   let chatModels = $derived(app.models.filter((m) => !m.name.includes('embed')));
+  let modelShort = $derived(current?.chat.model.split('/').pop() ?? '');
+  let blank = $derived(!!current && !stored.length && !live.length && !running);
+  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => k !== 'tools' && k !== 'think').length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
 
-  async function loadChats() {
-    chats = await api.chats();
-  }
+  // Stored + live items as turns: a user message, or everything the assistant did until the next one.
+  let turns = $derived.by(() => {
+    const out = [];
+    for (const it of [...stored, ...live]) {
+      if (it.kind === 'round') continue;
+      if (it.kind === 'user') out.push({ user: it });
+      else {
+        let t = out[out.length - 1];
+        if (!t || t.user) out.push((t = { items: [] }));
+        t.items.push(it);
+      }
+    }
+    return out;
+  });
 
-  async function open(id) {
+  let ctx = $derived({ chat: current?.chat, presets, modelSettings: current?.model_settings, modelInfo });
+  let thinkValues = $derived(modelInfo?.thinking?.values ?? (modelInfo?.capabilities?.includes('thinking') ? [false, true] : null));
+  let thinkNow = $derived(current?.chat.overrides?.think ?? inherited('think', ctx)[0] ?? modelInfo?.thinking?.default ?? null);
+
+  // Sidebar selection → this view.
+  $effect(() => {
+    const id = chatStore.openId;
+    const nonce = chatStore.draftNonce;
+    const have = chatModels.length;
+    untrack(() => {
+      if (id != null) {
+        if (current?.chat.id !== id) open(id);
+      } else if (have && (!isDraft || nonce !== seenNonce)) {
+        seenNonce = nonce;
+        startDraft();
+      }
+    });
+  });
+
+  // A rename in the sidebar must not be undone by this view's next update_chat.
+  $effect(() => {
+    const r = app.chatTitleChanged;
+    if (r && current?.chat.id === r.id) untrack(() => (current.chat.title = r.title));
+  });
+
+  // Composer grows with its text, up to a limit.
+  $effect(() => {
+    input;
+    if (!composer) return;
+    composer.style.height = 'auto';
+    composer.style.height = Math.min(composer.scrollHeight, 260) + 'px';
+  });
+
+  function resetView() {
     pending = [];
     clearTimeout(flushTimer);
     flushTimer = null;
-    current = await api.chat(id);
-    running = current.running;
     live = [];
-    modelInfo = await api.modelInfo(current.chat.model).catch(() => null);
-    checkVram();
-    preload(current.chat.model);
+    editing = null;
+    status = '';
+  }
+
+  function startDraft() {
+    resetView();
+    const names = chatModels.map((m) => m.name);
+    const model = [chatStore.draftModel, chatStore.list[0]?.model, names[0]].find((m) => m && names.includes(m));
+    if (!model) {
+      current = null;
+      return;
+    }
+    const row = app.models.find((m) => m.name === model);
+    current = {
+      chat: { id: null, title: 'New chat', model, preset_id: null, overrides: {}, system_prompt: '' },
+      messages: [],
+      model_settings: row?.settings ?? null,
+      running: false,
+    };
+    running = false;
+    afterModelChange(model);
+    tick().then(() => composer?.focus());
+  }
+
+  async function open(id) {
+    resetView();
+    try {
+      current = await api.chat(id);
+    } catch (e) {
+      toast(String(e));
+      chatStore.openId = null;
+      return;
+    }
+    running = current.running;
+    afterModelChange(current.chat.model);
     await tick();
     scrollDown(true);
+  }
+
+  async function afterModelChange(model) {
+    modelInfo = null;
+    modelInfo = await api.modelInfo(model).catch(() => null);
+    checkVram();
+    preload(model);
   }
 
   async function preload(model) {
@@ -80,62 +171,94 @@
     await api.answerNow(current.chat.id).catch((e) => toast(String(e)));
   }
 
-  async function newChat() {
-    const model = current?.chat.model ?? chatModels[0]?.name;
-    if (!model) return toast('Install a model first (Get models).');
-    const c = await api.createChat(model);
-    await loadChats();
-    await open(c.id);
+  async function saveChat() {
+    if (!isDraft) await api.updateChat($state.snapshot(current.chat)).catch((e) => toast(String(e)));
   }
 
   async function setModel(model) {
+    chatStore.draftModel = model;
+    if (isDraft) {
+      current.chat.model = model;
+      current.model_settings = app.models.find((m) => m.name === model)?.settings ?? null;
+      afterModelChange(model);
+      return;
+    }
     current.chat.model = model;
-    await api.updateChat(current.chat);
+    await saveChat();
     await open(current.chat.id);
+    loadChats();
   }
 
   async function setPreset(id) {
     current.chat.preset_id = id === '' ? null : Number(id);
-    await api.updateChat(current.chat);
+    if (isDraft) return;
+    await saveChat();
     current = await api.chat(current.chat.id);
   }
 
   async function setOverrides(o) {
     current.chat.overrides = o;
-    await api.updateChat(current.chat);
+    await saveChat();
   }
 
   async function saveSystem(text) {
     current.chat.system_prompt = text;
-    await api.updateChat(current.chat);
-    showSystem = false;
+    await saveChat();
   }
 
-  async function rename(title) {
-    if (!title.trim() || title === current.chat.title) return;
-    current.chat.title = title.trim();
-    await api.updateChat(current.chat);
-    loadChats();
+  function setThink(v) {
+    setOverrides({ ...(current.chat.overrides ?? {}), think: v });
+  }
+  function resetThink() {
+    const o = { ...(current.chat.overrides ?? {}) };
+    delete o.think;
+    setOverrides(o);
+  }
+
+  function toggleControls() {
+    app.controls = !app.controls;
+    savePref('kestrel.controls', app.controls ? '1' : '0');
+  }
+
+  // The draft becomes a real chat with its first message.
+  async function materialize() {
+    const d = $state.snapshot(current.chat);
+    const c = await api.createChat(d.model);
+    if (d.preset_id != null || d.system_prompt || Object.keys(d.overrides ?? {}).length) {
+      await api.updateChat({ ...c, preset_id: d.preset_id, system_prompt: d.system_prompt, overrides: d.overrides });
+    }
+    current = await api.chat(c.id);
+    chatStore.openId = c.id;
   }
 
   async function send() {
     const text = input.trim();
     if (!text || running || !current) return;
+    if (isDraft) {
+      try {
+        await materialize();
+      } catch (e) {
+        return toast(String(e));
+      }
+    }
     input = '';
     current.messages = [...current.messages, { id: -1, role: 'user', content: text, meta: {} }];
     live = [];
     running = true;
     stickToBottom = true;
+    await tick();
+    scrollDown(true);
     try {
       await api.send(current.chat.id, text);
     } catch (e) {
       running = false;
       toast(String(e));
     }
+    loadChats();
   }
 
   async function stop() {
-    if (current) await api.stop(current.chat.id);
+    if (current?.chat.id != null) await api.stop(current.chat.id);
   }
 
   async function regenerate() {
@@ -155,34 +278,6 @@
     current.messages = current.messages.filter((m) => m.id < id);
     current.messages = [...current.messages, { id: -1, role: 'user', content: text, meta: {} }];
     await api.rewindAndSend(current.chat.id, id, text).catch((e) => ((running = false), toast(String(e))));
-  }
-
-  function askDelete(ids) {
-    if (!ids.length) return;
-    confirmDelete = { ids, titles: ids.map((id) => chats.find((c) => c.id === id)?.title ?? 'chat') };
-  }
-
-  async function removeChats() {
-    const { ids } = confirmDelete;
-    confirmDelete = null;
-    try {
-      await api.deleteChats(ids);
-    } catch (e) {
-      toast(String(e));
-    }
-    picked = picked.filter((id) => !ids.includes(id));
-    if (!picked.length) selecting = false;
-    const wasOpen = current && ids.includes(current.chat.id);
-    await loadChats();
-    if (wasOpen) {
-      current = null;
-      if (chats.length) open(chats[0].id);
-    }
-    toast(ids.length > 1 ? `Deleted ${ids.length} chats.` : 'Chat deleted.');
-  }
-
-  function togglePick(id) {
-    picked = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
   }
 
   async function unloadModel() {
@@ -212,6 +307,32 @@
     }
   }
 
+  async function copy(text, key) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    copied = key;
+    setTimeout(() => copied === key && (copied = ''), 1500);
+  }
+
+  // Copy buttons on code blocks (rendered markdown).
+  function transcriptClick(e) {
+    const b = e.target.closest?.('button.codecopy');
+    if (!b) return;
+    const code = b.closest('.codeblock')?.querySelector('pre');
+    if (!code) return;
+    copy(code.textContent, 'code');
+    b.textContent = 'Copied';
+    setTimeout(() => (b.textContent = 'Copy'), 1500);
+  }
+
   function scrollDown(force = false) {
     if (scroller && (force || stickToBottom)) scroller.scrollTop = scroller.scrollHeight;
   }
@@ -220,7 +341,7 @@
   }
 
   function keydown(e) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       send();
     }
@@ -255,11 +376,10 @@
   }
 
   onMount(() => {
-    loadChats().then(() => chats.length && open(chats[0].id));
     api.presets().then((p) => (presets = p));
     const subs = [
       listen('turn', async (e) => {
-        if (!current || e.payload.chat_id !== current.chat.id) return;
+        if (current?.chat.id == null || e.payload.chat_id !== current.chat.id) return;
         const ev = e.payload.event;
         if (ev.type === 'status') {
           status = ev.message;
@@ -272,7 +392,7 @@
         flushTimer ??= setTimeout(flushTurn, 30);
       }),
       listen('turn_finished', async (e) => {
-        if (!current || e.payload.chat_id !== current.chat.id) return;
+        if (current?.chat.id == null || e.payload.chat_id !== current.chat.id) return;
         flushTurn();
         const keep = live.filter((i) => i.kind === 'error');
         current = await api.chat(current.chat.id);
@@ -287,165 +407,166 @@
   });
 </script>
 
-<div class="chat">
-  <aside class="list col">
-    {#if selecting}
-      <div class="row selbar">
-        <button class="small" onclick={() => (picked = picked.length === chats.length ? [] : chats.map((c) => c.id))}>{picked.length === chats.length ? 'None' : 'All'}</button>
-        <button class="danger small grow" onclick={() => askDelete(picked)} disabled={!picked.length}>Delete {picked.length || ''}</button>
-        <button class="ghost small" onclick={() => ((selecting = false), (picked = []))}>Done</button>
-      </div>
-    {:else}
-      <div class="row">
-        <button class="primary grow" onclick={newChat}>New chat</button>
-        <button class="ghost small" onclick={() => (selecting = true)} disabled={!chats.length} title="Select chats to delete">Select</button>
-      </div>
-    {/if}
-    <div class="scroll grow">
-      {#each chats as c (c.id)}
-        <div class="itemwrap">
-          {#if selecting}
-            <label class="item pick" class:active={picked.includes(c.id)}>
-              <span class="row"><input type="checkbox" checked={picked.includes(c.id)} onchange={() => togglePick(c.id)} /><span class="t">{c.title}</span></span>
-              <span class="m faint">{c.model.split('/').pop()} · {when(c.updated_at)}</span>
-            </label>
-          {:else}
-            <button class="item" class:active={current?.chat.id === c.id} onclick={() => open(c.id)}>
-              <span class="t">{c.title}</span>
-              <span class="m faint">{c.model.split('/').pop()} · {when(c.updated_at)}</span>
-            </button>
-            <button class="ghost small del" onclick={() => askDelete([c.id])} title="Delete chat" aria-label="Delete chat {c.title}">🗑</button>
-          {/if}
-        </div>
-      {:else}
-        <p class="faint small">No chats yet.</p>
-      {/each}
-    </div>
-  </aside>
+{#snippet avatar()}
+  <div class="av" aria-hidden="true">
+    <svg width="15" height="15" viewBox="0 0 24 24"><path d="M3 9 L12 4 L21 9 L12 13 Z" fill="currentColor" /><path d="M12 13 L12 20 L8 16 Z" fill="currentColor" opacity=".6" /></svg>
+  </div>
+{/snippet}
 
+<div class="chat">
   {#if current}
-    <section class="conv">
-      <header class="row">
-        <input class="title" value={current.chat.title} onchange={(e) => rename(e.currentTarget.value)} aria-label="Chat title" />
-        <select value={current.chat.model} onchange={(e) => setModel(e.currentTarget.value)} disabled={running} aria-label="Model">
-          {#each chatModels as m}<option value={m.name}>{m.name}</option>{/each}
-        </select>
-        <select value={current.chat.preset_id ?? ''} onchange={(e) => setPreset(e.currentTarget.value)} aria-label="Preset">
-          <option value="">No preset</option>
-          {#each presets as p}<option value={p.id}>{p.name}</option>{/each}
-        </select>
+    <section class="conv" class:blank>
+      <header class="nav row">
+        <ModelPicker value={current.chat.model} models={chatModels} disabled={running} onpick={setModel} />
         {#if modelLoaded}
-          <button class="ghost" onclick={unloadModel} disabled={!!modelBusy || running} title={running ? 'Stop the reply first' : `Unload ${current.chat.model}: frees ${gb(modelLoaded.vram)} VRAM, ${gb(modelLoaded.ram)} RAM`}>⏏ {modelBusy === 'unload' ? 'Unloading…' : 'Unload'}</button>
+          <span class="chip ok" title="{current.chat.model}: {gb(modelLoaded.vram)} VRAM, {gb(modelLoaded.ram)} RAM (measured)"><span class="led"></span>{gb(modelLoaded.vram)}{modelLoaded.ram > 0.5e9 ? ` + ${gb(modelLoaded.ram)} RAM` : ''}</span>
+          <button class="icon sm" onclick={unloadModel} disabled={!!modelBusy || running} aria-label="Unload" title={running ? 'Stop the reply first' : `Unload ${current.chat.model}: frees ${gb(modelLoaded.vram)} VRAM, ${gb(modelLoaded.ram)} RAM`}><Icon name="eject" size={16} /></button>
         {:else}
-          <button class="ghost" onclick={loadModel} disabled={!!modelBusy || !!loadingModel} title="Load {current.chat.model} now">▶ {modelBusy === 'load' ? 'Loading…' : 'Load'}</button>
+          <button class="pill" onclick={loadModel} disabled={!!modelBusy || !!loadingModel} aria-label="Load" title="Load {current.chat.model} now"><Icon name="play" size={12} />{modelBusy === 'load' || loadingModel ? 'Loading…' : 'Load'}</button>
         {/if}
-        <button class="ghost" onclick={() => (showModelSettings = true)} title="Context, GPU layers, KV cache for {current.chat.model}">⚙ Model settings</button>
-        <button class="ghost" class:accent={current.chat.system_prompt} onclick={() => ((systemDraft = current.chat.system_prompt), (showSystem = true))}>System prompt</button>
-        <button class="ghost" onclick={() => askDelete([current.chat.id])} disabled={running} title="Delete chat">🗑</button>
+        <div class="grow"></div>
+        <button class="icon" onclick={() => (showModelSettings = true)} aria-label="Model settings" title="Model settings: context, GPU layers, KV cache for {current.chat.model}"><Icon name="cpu" /></button>
+        <button class="icon badged" class:on={app.controls} onclick={toggleControls} aria-label="Controls" aria-pressed={app.controls} title="Controls: preset, system prompt, sampling">
+          <Icon name="sliders" />{#if overrideCount}<span class="badge">{overrideCount}</span>{/if}
+        </button>
+        {#if !isDraft}<button class="icon" onclick={() => askDelete([current.chat.id])} disabled={running} aria-label="Delete chat" title="Delete chat"><Icon name="trash" /></button>{/if}
       </header>
 
       {#if loadingModel || status}
-        <div class="banner info">{status || `Loading ${loadingModel}…`}</div>
+        <div class="banner info"><span class="spin"></span>{status || `Loading ${loadingModel}…`}</div>
       {:else if vram && vram.verdict === 'too_big'}
         <div class="banner bad">
-          {vram.summary}
+          <span class="grow">{vram.summary}</span>
           <button class="small" onclick={() => (app.view = 'models')}>Adjust in Models</button>
         </div>
       {:else if vram && vram.verdict === 'split'}
         <div class="banner warn">
-          <b>{current.chat.model}</b>: {gb(vram.vram_bytes)} on the GPU, {gb(vram.ram_bytes)} in RAM{vram.expert_layers_on_cpu ? ' (MoE experts)' : ''}. Replies will be slower than all-GPU.
+          <span class="grow"><b>{modelShort}</b>: {gb(vram.vram_bytes)} on the GPU, {gb(vram.ram_bytes)} in RAM{vram.expert_layers_on_cpu ? ' (MoE experts)' : ''}. Replies will be slower than all-GPU.</span>
           <button class="small" onclick={() => (app.view = 'models')}>Adjust in Models</button>
         </div>
       {/if}
 
-      <div class="transcript scroll" bind:this={scroller} onscroll={onScroll}>
-        <div class="inner">
-          {#each [...stored, ...live] as it, i (i)}
-            {#if it.kind === 'user'}
-              <div class="msg user">
-                {#if editing?.id === it.id}
-                  <textarea rows="4" bind:value={editing.text}></textarea>
-                  <div class="row end"><button class="ghost" onclick={() => (editing = null)}>Cancel</button><button class="primary" onclick={saveEdit}>Resend</button></div>
-                {:else}
-                  <div class="utext">{it.text}</div>
-                  {#if !running && it.id > 0}<button class="ghost small edit" onclick={() => (editing = { id: it.id, text: it.text })}>Edit</button>{/if}
-                {/if}
+      {#if !blank}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <div class="transcript scroll" bind:this={scroller} onscroll={onScroll} onclick={transcriptClick}>
+          <div class="inner">
+            {#each turns as t, ti (ti)}
+              {#if t.user}
+                {@const it = t.user}
+                <div class="msg user">
+                  {#if editing?.id === it.id}
+                    <div class="editbox">
+                      <textarea rows="4" bind:value={editing.text}></textarea>
+                      <div class="row end"><button class="ghost small" onclick={() => (editing = null)}>Cancel</button><button class="primary small" onclick={saveEdit}>Resend</button></div>
+                    </div>
+                  {:else}
+                    <div class="bubble utext">{it.text}</div>
+                    <div class="uacts row">
+                      {#if !running && it.id > 0}<button class="icon sm edit" onclick={() => (editing = { id: it.id, text: it.text })} aria-label="Edit" title="Edit and resend"><Icon name="pencil" size={14} /></button>{/if}
+                      <button class="icon sm" onclick={() => copy(it.text, 'u' + ti)} aria-label="Copy message" title="Copy"><Icon name={copied === 'u' + ti ? 'check' : 'copy'} size={14} /></button>
+                    </div>
+                  {/if}
+                </div>
+              {:else}
+                {@const lastTurn = ti === turns.length - 1}
+                <div class="turn">
+                  {@render avatar()}
+                  <div class="tbody">
+                    <div class="who">{modelShort}</div>
+                    {#each t.items as it, i (i)}
+                      {@const lastItem = lastTurn && i === t.items.length - 1}
+                      {#if it.kind === 'thinking'}
+                        <ThinkingPanel item={it} hiddenByDefault={hideThinking} />
+                      {:else if it.kind === 'answer'}
+                        <div class="msg answer md">{@html renderMarkdown(it.text)}</div>
+                      {:else if it.kind === 'tool'}
+                        <ToolCard item={it} />
+                      {:else if it.kind === 'stop'}
+                        <div class="notice stop"><Icon name="stop" size={14} />{it.message}</div>
+                      {:else if it.kind === 'notice'}
+                        <div class="notice"><Icon name="info" size={14} />{it.message}</div>
+                      {:else if it.kind === 'error'}
+                        <div class="error-box">{it.message}</div>
+                      {/if}
+                      {#if it.stats || (lastItem && canRegen)}
+                        <div class="actions row" class:keep={lastItem}>
+                          {#if it.kind === 'answer'}<button class="icon sm" onclick={() => copy(it.text, `${ti}.${i}`)} aria-label="Copy" title="Copy"><Icon name={copied === `${ti}.${i}` ? 'check' : 'copy'} size={15} /></button>{/if}
+                          {#if lastItem && canRegen}<button class="icon sm" onclick={regenerate} aria-label="Regenerate" title="Regenerate"><Icon name="refresh" size={15} /></button>{/if}
+                          {#if it.stats}<span class="stats">{statsLine(it.stats)}</span>{/if}
+                        </div>
+                      {/if}
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+            {/each}
+            {#if running && !live.some((i) => i.kind !== 'round')}
+              <div class="turn">
+                {@render avatar()}
+                <div class="tbody"><div class="who">{modelShort}</div><div class="typing" aria-label="Waiting for the model"><span></span><span></span><span></span></div></div>
               </div>
-            {:else if it.kind === 'thinking'}
-              <ThinkingPanel item={it} hiddenByDefault={hideThinking} />
-            {:else if it.kind === 'answer'}
-              <div class="msg answer md">{@html renderMarkdown(it.text)}</div>
-              {#if it.stats}<div class="stats faint">{statsLine(it.stats)}</div>{/if}
-            {:else if it.kind === 'statsonly'}
-              <div class="stats faint">{statsLine(it.stats)}</div>
-            {:else if it.kind === 'tool'}
-              <ToolCard item={it} />
-            {:else if it.kind === 'stop'}
-              <div class="notice stop">⏹ {it.message}</div>
-            {:else if it.kind === 'notice'}
-              <div class="notice">ⓘ {it.message}</div>
-            {:else if it.kind === 'error'}
-              <div class="error-box">{it.message}</div>
             {/if}
-          {/each}
-          {#if running && !live.some((i) => i.kind !== 'round')}
-            <div class="faint pulse">Waiting for the model…</div>
-          {/if}
-          {#if !running && lastUser && stored.length && stored[stored.length - 1].kind !== 'user'}
-            <div class="row"><button class="ghost small" onclick={regenerate}>↻ Regenerate</button></div>
-          {/if}
+          </div>
         </div>
-      </div>
+      {/if}
 
-      <footer>
-        <DialBar chat={current.chat} {presets} modelSettings={current.model_settings} {modelInfo} onoverrides={setOverrides} />
-        <div class="composer row">
-          <textarea rows="3" placeholder="Message {current.chat.model}…  (Enter to send, Shift+Enter for a new line)" bind:value={input} onkeydown={keydown}></textarea>
-          {#if running}
-            <div class="col runbtns">
-              {#if thinkingNow && isLlama()}<button class="small" onclick={answerNow} title="End the thinking and let the model answer now">Answer now</button>{/if}
-              <button class="danger stopbtn" onclick={stop}>Stop</button>
-            </div>
-          {:else}
-            <button class="primary" onclick={send} disabled={!input.trim()}>Send</button>
-          {/if}
+      <div class="dock">
+        {#if blank}
+          <div class="hello col">
+            <div class="bigav">{@render avatar()}</div>
+            <h1>{modelShort}</h1>
+            <p class="faint">How can I help you today?</p>
+          </div>
+        {/if}
+        <div class="composer">
+          <textarea bind:this={composer} rows="1" placeholder="Message {modelShort}" bind:value={input} onkeydown={keydown}></textarea>
+          <div class="bar row">
+            <ToolsMenu chat={current.chat} {modelInfo} onoverrides={setOverrides} />
+            {#if thinkValues}
+              <div class="think row" title="Thinking for this chat">
+                <span class="lbl">Think</span>
+                <div class="seg">
+                  {#each thinkValues as v}
+                    <button class:on={thinkNow === v} onclick={() => setThink(v)}>{v === true ? 'on' : v === false ? 'off' : v}</button>
+                  {/each}
+                </div>
+                {#if current.chat.overrides?.think != null}<button class="ghost small" title="Use the model default" onclick={resetThink}>↺</button>{/if}
+              </div>
+            {/if}
+            {#if thinkingNow && isLlama()}<button class="pill" onclick={answerNow} title="End the thinking and let the model answer now"><Icon name="fast" size={13} />Answer now</button>{/if}
+            <div class="grow"></div>
+            {#if running}
+              <button class="send stop" onclick={stop} aria-label="Stop" title="Stop (Esc)"><Icon name="stop" size={14} stroke={2.4} /></button>
+            {:else}
+              <button class="send" onclick={send} disabled={!input.trim()} aria-label="Send" title="Send (Enter)"><Icon name="arrowUp" size={18} stroke={2.2} /></button>
+            {/if}
+          </div>
         </div>
-      </footer>
+        <div class="hint">Enter to send · Shift+Enter for a new line{running ? ' · Esc stops' : ''}</div>
+      </div>
     </section>
-  {:else}
+
+    {#if app.controls}
+      {#key current.chat.id ?? `draft${chatStore.draftNonce}`}
+        <ControlsPanel chat={current.chat} {presets} modelSettings={current.model_settings} {modelInfo} onoverrides={setOverrides} onpreset={setPreset} onsystem={saveSystem} onclose={toggleControls} />
+      {/key}
+    {/if}
+  {:else if app.modelsLoaded}
     <section class="empty col">
-      <h2>No chat open</h2>
-      <p class="muted">Start one with <b>New chat</b>.</p>
+      {#if app.modelsError}
+        <h2>Couldn't list models</h2>
+        <p class="error-box small">{app.modelsError}</p>
+      {:else if !chatModels.length}
+        <h2>No models installed</h2>
+        <p class="muted">Download one to start chatting.</p>
+        <button class="primary" onclick={() => (app.view = 'get')}>Get models</button>
+      {:else}
+        <h2>No chat open</h2>
+        <p class="muted">Start one with <b>New chat</b>.</p>
+      {/if}
     </section>
   {/if}
 </div>
-
-{#if showSystem}
-  <Modal title="System prompt for this chat" onclose={() => (showSystem = false)}>
-    <p class="faint small">Overrides the preset's and the model's system prompt. Changing it mid-chat means the next reply re-reads the whole conversation (no prompt cache).</p>
-    <textarea rows="10" style="width:100%" bind:value={systemDraft}></textarea>
-    {#snippet actions()}
-      <button onclick={() => (showSystem = false)}>Cancel</button>
-      <button class="primary" onclick={() => saveSystem(systemDraft)}>Save</button>
-    {/snippet}
-  </Modal>
-{/if}
-
-{#if confirmDelete}
-  {@const n = confirmDelete.ids.length}
-  <Modal title={n > 1 ? `Delete ${n} chats?` : 'Delete this chat?'} onclose={() => (confirmDelete = null)}>
-    {#if n === 1}
-      <p>“{confirmDelete.titles[0]}” and its messages will be removed.</p>
-    {:else}
-      <ul class="dellist">{#each confirmDelete.titles.slice(0, 8) as t}<li>{t}</li>{/each}{#if n > 8}<li class="faint">…and {n - 8} more</li>{/if}</ul>
-    {/if}
-    <p class="faint small">This can't be undone. Replies in progress are stopped. The audit log keeps its tool-call entries.</p>
-    {#snippet actions()}
-      <button onclick={() => (confirmDelete = null)}>Cancel</button>
-      <button class="danger" onclick={removeChats}>Delete {n > 1 ? `${n} chats` : 'chat'}</button>
-    {/snippet}
-  </Modal>
-{/if}
 
 {#if showModelSettings && current}
   <ModelSettingsDialog model={current.chat.model} {modelInfo} {running} onclose={() => ((showModelSettings = false), checkVram())} />
@@ -453,48 +574,87 @@
 
 <style>
   .chat { display: flex; height: 100%; }
-  .list { width: 250px; flex: none; border-right: 1px solid var(--line); padding: 10px; background: var(--bg-2); }
-  .item { display: flex; flex-direction: column; align-items: flex-start; width: 100%; background: none; border: none; padding: 7px 9px; text-align: left; gap: 1px; }
-  .item.active { background: var(--bg-4); }
-  .item .t { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .item .m { font-size: 11px; }
-  .item .row { width: 100%; gap: 6px; }
-  .item.pick { cursor: pointer; color: var(--text); border-radius: 6px; }
-  .itemwrap { position: relative; }
-  .itemwrap .del { position: absolute; top: 6px; right: 2px; opacity: 0; }
-  .itemwrap:hover .del, .itemwrap .del:focus-visible { opacity: 1; }
-  .itemwrap:hover .item:not(.pick) .t { padding-right: 26px; }
-  .selbar { gap: 4px; }
-  .dellist { margin: 0 0 8px; padding-left: 20px; }
-  .conv { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  header { padding: 8px 14px; border-bottom: 1px solid var(--line); }
-  .title { flex: 1; background: transparent; border-color: transparent; font-weight: 600; font-size: 15px; }
-  .title:hover { border-color: var(--line); }
-  header select { max-width: 280px; }
-  header .accent { color: var(--accent-2); }
-  .banner { padding: 7px 14px; font-size: 13px; border-bottom: 1px solid var(--line); }
-  .banner.warn { background: #3a3020; color: #f0d9a0; }
-  .banner.info { background: #1c2733; color: var(--info); }
-  .banner.bad { background: #3a1f1f; color: #f2b0b0; }
-  .runbtns { gap: 4px; align-self: stretch; }
-  .runbtns .stopbtn { flex: 1; }
+  .conv { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+
+  /* navbar */
+  .nav { height: 52px; flex: none; padding: 0 12px 0 10px; gap: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); padding: 2px 9px; border-radius: var(--radius-pill); background: var(--bg-2); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  .chip .led { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .badged { position: relative; }
+  .badge { position: absolute; top: 1px; right: 0; min-width: 15px; height: 15px; padding: 0 4px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-ink); font-size: 10px; font-weight: 700; line-height: 15px; }
+
+  /* banners */
+  .banner { display: flex; align-items: center; gap: 10px; margin: 0 auto 6px; width: min(820px, calc(100% - 40px)); padding: 7px 12px; font-size: 13px; border-radius: var(--radius-lg); border: 1px solid; }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+  .banner.info { background: var(--info-bg); color: var(--interactive-text); border-color: var(--info-line); }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); border-color: var(--bad-line); }
+  .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* transcript */
   .transcript { flex: 1; }
-  .inner { max-width: 860px; margin: 0 auto; padding: 18px 22px 30px; }
-  .msg.user { margin: 18px 0 8px; padding: 10px 14px; background: var(--bg-3); border-radius: 10px; position: relative; }
-  .utext { white-space: pre-wrap; }
-  .edit { position: absolute; top: 4px; right: 4px; opacity: 0; }
-  .msg.user:hover .edit { opacity: 1; }
-  .msg.user textarea { width: 100%; }
+  .inner { max-width: 820px; margin: 0 auto; padding: 14px 24px 36px; }
+  .msg.user { display: flex; flex-direction: column; align-items: flex-end; margin: 22px 0 6px; }
+  .bubble { max-width: 78%; padding: 10px 16px; background: var(--bg-3); border-radius: 20px; border-bottom-right-radius: 6px; }
+  .utext { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .uacts { gap: 0; margin-top: 3px; opacity: 0; transition: opacity .12s; }
+  .msg.user:hover .uacts, .uacts:focus-within { opacity: 1; }
+  .editbox { width: 100%; background: var(--bg-3); border-radius: var(--radius-xl); padding: 10px; }
+  .editbox textarea { width: 100%; background: transparent; border: none; resize: vertical; }
   .end { justify-content: flex-end; margin-top: 6px; }
-  .msg.answer { margin: 6px 0; }
-  .stats { font-size: 11px; margin: 2px 0 10px; }
-  .notice { margin: 8px 0; padding: 7px 11px; border-radius: 6px; background: #1c2733; color: var(--info); font-size: 13px; }
-  .notice.stop { background: #3a2a1a; color: #f2c08a; border: 1px solid #6b4a2b; font-weight: 500; }
-  footer { border-top: 1px solid var(--line); padding: 4px 14px 12px; background: var(--bg-2); }
-  .composer textarea { flex: 1; resize: none; }
-  .composer button { align-self: stretch; min-width: 80px; }
-  .stopbtn { font-weight: 600; }
+
+  .turn { display: flex; gap: 14px; margin: 14px 0 6px; }
+  .av { width: 28px; height: 28px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(250, 178, 131, .25); }
+  .tbody { flex: 1; min-width: 0; }
+  .who { font-weight: 600; font-size: 13.5px; line-height: 28px; margin-bottom: 2px; }
+  .msg.answer { margin: 4px 0; }
+  .actions { gap: 2px; margin: 4px 0 10px -4px; opacity: 0; transition: opacity .12s; }
+  .turn:hover .actions, .actions.keep, .actions:focus-within { opacity: 1; }
+  .stats { font-size: 11.5px; color: var(--text-3); margin-left: 6px; font-variant-numeric: tabular-nums; }
+  .notice { display: flex; align-items: center; gap: 8px; margin: 8px 0; padding: 8px 12px; border-radius: var(--radius-lg); background: var(--info-bg); border: 1px solid var(--info-line); color: var(--interactive-text); font-size: 13px; }
+  .notice.stop { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); font-weight: 500; }
+  .typing { display: flex; gap: 4px; padding: 10px 0; }
+  .typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); animation: blink 1.2s infinite ease-in-out; }
+  .typing span:nth-child(2) { animation-delay: .15s; }
+  .typing span:nth-child(3) { animation-delay: .3s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: .25; transform: scale(.85); } 40% { opacity: 1; transform: scale(1); } }
+
+  /* markdown code blocks with a header (rendered in lib/markdown.js) */
+  .transcript :global(.codeblock) { margin: .7em 0; border: 1px solid var(--line); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-deep); }
+  .transcript :global(.codehead) { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 12px; font-size: 11.5px; color: var(--text-3); background: var(--bg-2); border-bottom: 1px solid var(--line); font-family: var(--mono); }
+  .transcript :global(.codecopy) { background: none; border: none; color: var(--text-3); font-size: 11.5px; padding: 2px 8px; }
+  .transcript :global(.codecopy:hover) { color: var(--text); background: var(--bg-4); }
+  .transcript :global(.codeblock pre) { margin: 0; border: none; border-radius: 0; }
+
+  /* composer */
+  .dock { flex: none; padding: 4px 24px 10px; display: flex; flex-direction: column; align-items: center; position: relative; }
+  /* the transcript fades out above the composer */
+  .dock::before { content: ''; position: absolute; left: 0; right: 10px; bottom: 100%; height: 28px; background: linear-gradient(to bottom, transparent, var(--bg)); pointer-events: none; }
+  .conv.blank .dock::before { display: none; }
+  .conv.blank .dock { flex: 1; justify-content: center; padding-bottom: 14vh; }
+  .hello { align-items: center; gap: 4px; margin-bottom: 22px; text-align: center; }
+  .hello h1 { margin: 8px 0 0; font-size: 26px; }
+  .hello p { margin: 0; font-size: 15px; }
+  .bigav :global(.av) { width: 52px; height: 52px; }
+  .bigav :global(.av svg) { width: 26px; height: 26px; }
+  .composer {
+    width: 100%; max-width: 772px; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 24px;
+    padding: 10px 10px 8px 16px; transition: border-color .15s; box-shadow: 0 4px 24px rgba(0, 0, 0, .25);
+  }
+  .composer:focus-within { border-color: var(--line-3); }
+  .composer textarea { width: 100%; resize: none; background: none; border: none; padding: 6px 2px; max-height: 260px; line-height: 1.5; font-size: 14.5px; }
+  .bar { gap: 6px; padding-top: 4px; }
+  .think { gap: 6px; color: var(--text-3); margin-left: 4px; }
+  .think .lbl { font-size: 12.5px; }
+  .seg { display: flex; border: 1px solid var(--line-2); border-radius: var(--radius-pill); overflow: hidden; }
+  .seg button { border: none; border-radius: 0; padding: 2px 10px; font-size: 12px; background: transparent; color: var(--text-2); }
+  .seg button.on { background: var(--think-bg); color: var(--think); font-weight: 600; box-shadow: inset 0 0 0 1px var(--think-line); border-radius: var(--radius-pill); }
+  .send { width: 34px; height: 34px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: var(--text); color: var(--bg); border: none; }
+  .send:hover:not(:disabled) { background: #fff; border: none; }
+  .send:disabled { background: var(--bg-4); color: var(--text-3); opacity: 1; }
+  .send.stop { background: var(--text); }
+  .hint { font-size: 11.5px; color: var(--text-4); padding-top: 6px; }
+
   .empty { flex: 1; align-items: center; justify-content: center; }
-  .pulse { animation: pulse 1.4s ease-in-out infinite; }
-  @keyframes pulse { 50% { opacity: .45; } }
+  .empty h2 { margin: 0; }
 </style>

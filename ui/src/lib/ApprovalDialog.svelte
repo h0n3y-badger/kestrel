@@ -56,6 +56,6 @@
 
 <style>
   .path { display: block; padding: 6px 8px; background: var(--bg); border-radius: 6px; margin-top: 4px; word-break: break-all; }
-  .cmd { margin: 4px 0 0; padding: 10px; background: #0f0e12; border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
+  .cmd { margin: 4px 0 0; padding: 10px; background: var(--bg-deep); border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap; word-break: break-all; }
   .diff { max-height: 52vh; margin-top: 4px; }
 </style>

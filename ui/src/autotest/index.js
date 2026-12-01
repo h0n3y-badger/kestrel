@@ -3,11 +3,13 @@
 // the report file and exits (0 = all checks passed). Run via tools/autotest.sh.
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
+import { loadChats } from '../lib/chats.svelte.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const btn = (t) => $$('button').find((b) => b.textContent.trim().startsWith(t));
+// By visible text, or by aria-label for icon-only buttons (send, unload, controls…).
+const btn = (t) => $$('button').find((b) => b.textContent.trim().startsWith(t) || (!b.textContent.trim() && (b.getAttribute('aria-label') ?? '').startsWith(t)));
 
 function click(t) {
   const b = typeof t === 'string' ? btn(t) : t;
@@ -47,18 +49,22 @@ async function tab(name) {
   await sleep(500);
 }
 
+// "New chat" opens a draft; the chat itself is created by its first message.
 async function newChat(model = MODEL) {
-  await tab('Chat');
   click('New chat');
-  await until('chat header', () => $('header select'));
-  const sel = $('header select');
-  if (sel.value !== model) fill(sel, model);
-  await until(`chat to use ${model}`, async () => {
-    const chats = await invoke('list_chats');
-    return chats[0]?.model === model;
-  });
+  const trigger = await until('model picker', () => $('.picker .trigger'));
+  if (trigger.title !== model) {
+    trigger.click();
+    (await until(`${model} in the picker`, () => $$('.picker .opt').find((o) => o.dataset.model === model))).click();
+  }
+  await until(`draft to use ${model}`, () => $('.picker .trigger')?.title === model && $('.conv.blank'));
   await until('model loaded', () => !$('.banner.info') && $('.composer textarea'), 60000);
   await sleep(500);
+}
+
+async function openControls() {
+  if (!$('.controls')) click('Controls');
+  await until('controls panel', () => $('.controls .dialbar'));
 }
 
 async function send(text, ms = 180000) {
@@ -93,18 +99,18 @@ const scenarios = {
   // tool switches (and the engine refusing a turned-off tool), chat deletion.
   async chatctl() {
     await newChat();
-    const chatId = (await invoke('list_chats'))[0].id;
-    await until('Unload button', () => btn('⏏'), 60000);
-    click('⏏');
+    await check('New chat opens a draft (no chat stored yet)', (await invoke('list_chats')).length === 0);
+    await until('Unload button', () => btn('Unload'), 60000);
+    click('Unload');
     await until('model unloaded', async () => !(await invoke('running_models')).some((r) => r.name === MODEL), 30000);
-    await until('Load button', () => btn('▶'));
+    await until('Load button', () => btn('Load'));
     await check('Unload frees the model and offers Load', true);
-    click('▶');
+    click('Load');
     await until('model loaded again', async () => (await invoke('running_models')).some((r) => r.name === MODEL), 120000);
-    await until('Unload button back', () => btn('⏏'));
+    await until('Unload button back', () => btn('Unload'));
     await check('Load button loads the model', true);
 
-    click('⚙ Model settings');
+    click('Model settings');
     const dlg = await until('model settings dialog', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent.startsWith('Model settings')));
     const kv = [...dlg.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === 'q8_0'));
     const kvBefore = kv.value;
@@ -116,17 +122,22 @@ const scenarios = {
     await check('model settings dialog saves per-model settings', ms?.kv_type === 'q8_0', JSON.stringify(ms?.kv_type));
     await invoke('save_model_settings', { name: MODEL, settings: { ...ms, kv_type: kvBefore || null } });
 
-    click('🛠 Tools');
+    click('Tools');
     const menu = await until('tools menu', () => $('.tools .menu'));
     const web = [...menu.querySelectorAll('label')].find((l) => l.textContent.includes('Web search')).querySelector('input');
     await check('web search on by default', web.checked);
     click(web);
-    await until('override saved', async () => (await invoke('get_chat', { id: chatId })).chat.overrides?.tools?.web === false);
-    await check('turning a tool off is stored on this chat only', btn('🛠 Tools').textContent.includes('5/6'), btn('🛠 Tools').textContent.trim());
+    await until('tools button to count 5/6', () => btn('Tools').textContent.includes('5/6'), 5000).catch(() => {});
+    await check('turning a tool off shows on the Tools button', btn('Tools').textContent.includes('5/6'), btn('Tools').textContent.trim());
     document.body.click();
     await sleep(200);
     await send('Use the web_search tool to look up the current Linux kernel version, then answer in one line.');
-    const msgs = (await invoke('get_chat', { id: chatId })).messages;
+    const chats = await invoke('list_chats');
+    await check('first message turns the draft into one listed chat', chats.length === 1 && !!$$('.sidebar .item.active').length, `${chats.length} chats`);
+    const chatId = chats[0].id;
+    const view = await invoke('get_chat', { id: chatId });
+    await check('draft tool switch is stored on the new chat', view.chat.overrides?.tools?.web === false, JSON.stringify(view.chat.overrides));
+    const msgs = view.messages;
     const webCalls = msgs.filter((m) => m.role === 'tool' && /^web_/.test(m.tool_name ?? ''));
     await check('turned-off web tool is never run', webCalls.every((m) => m.meta?.decision === 'refused'), JSON.stringify(webCalls.map((m) => m.meta?.decision)));
     const other = await invoke('create_chat', { model: MODEL });
@@ -134,10 +145,10 @@ const scenarios = {
 
     // Hover delete on one chat, then select mode for the rest.
     await invoke('create_chat', { model: MODEL });
-    click('Chat');
-    await tab('Models');
-    await tab('Chat');
+    await loadChats();
+    await sleep(300);
     const n0 = (await invoke('list_chats')).length;
+    await check('sidebar lists every chat', $$('.sidebar .itemwrap').length === n0, `${$$('.sidebar .itemwrap').length} of ${n0}`);
     click($$('.itemwrap .del')[0]);
     let modal = await until('delete dialog', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent === 'Delete this chat?'));
     click([...modal.querySelectorAll('footer button')].find((b) => b.textContent.trim() === 'Delete chat'));
@@ -149,8 +160,8 @@ const scenarios = {
     modal = await until('bulk delete dialog', () => $$('.modal').find((m) => /^Delete \d+ chats\?$/.test(m.querySelector('h3')?.textContent ?? '')));
     click([...modal.querySelectorAll('footer button')].find((b) => b.textContent.trim().startsWith('Delete')));
     await until('all chats gone', async () => (await invoke('list_chats')).length === 0);
-    const empty = await until('empty view', () => $('.empty h2')?.textContent === 'No chat open', 5000).catch(() => false);
-    await check('select mode deletes all chats', empty);
+    const empty = await until('new-chat draft', () => $('.conv.blank') && !$$('.sidebar .itemwrap').length, 5000).catch(() => false);
+    await check('select mode deletes all chats, view falls back to a new chat', !!empty);
   },
 
   // Web search settings, proxy test, MCP servers tab (bundled kestrel-search over
@@ -201,7 +212,8 @@ const scenarios = {
     await setSettings((s) => ({ mcp_servers: s.mcp_servers.map((m) => ({ ...m, enabled: false })) }));
 
     // Captcha pop-up (event as the engine would send it).
-    await tab('Chat');
+    click('New chat');
+    await sleep(500);
     await emit('turn', { chat_id: -1, event: { type: 'web_blocked', engines: ['ddg'], message: 'ddg showed a captcha or rate limit. Kestrel skips it for 10 minutes and uses the other engines.' } });
     const modal = await until('captcha dialog', () => $$('.modal').find((m) => m.textContent.includes('captcha')), 5000);
     const buttons = [...modal.querySelectorAll('footer button')].map((b) => b.textContent.trim());
@@ -281,6 +293,7 @@ const scenarios = {
     const ttft = Number(/first token (\d+) ms/.exec(second)?.[1] ?? 99999);
     await check('follow-up reuses the loaded model (first token < 3 s)', ttft < 3000, second);
     // Per-chat override: temperature dial writes an override and resets.
+    await openControls();
     const dial = $('.dialbar .first input[type=range]');
     fill(dial, '1.3');
     await sleep(400);
@@ -354,6 +367,7 @@ const scenarios = {
     await newChat();
     const off = $$('.seg button').find((b) => b.textContent === 'off');
     if (off) off.click();
+    await openControls();
     fill($('.dialbar .first input[type=range]'), '0');
     await sleep(300);
     await send('Write the sentence "I am checking the configuration file again." 300 times in a row, one per line, no other text.');
@@ -433,8 +447,8 @@ export async function runAutotest(spec) {
     failures++;
     await log(`ERROR ${e.message}`);
     await log({
-      view: $('nav .tab.active')?.textContent.trim(),
-      model: $('header select')?.value,
+      view: $('.sidebar .navitem.active')?.textContent.trim() ?? 'chat',
+      model: $('.picker .trigger')?.title,
       composer: $('.composer textarea')?.value,
       buttons: $$('button').map((b) => b.textContent.trim()).filter(Boolean).slice(0, 30),
       errors: $$('.error-box, .notice').map((e) => e.textContent.slice(0, 200)),

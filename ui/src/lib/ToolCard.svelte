@@ -1,6 +1,8 @@
 <script>
   // One tool call in the transcript. Memory lookups get their own look, because
   // every lookup has to be visible in the chat.
+  import Icon from './Icon.svelte';
+
   let { item } = $props();
   let open = $state(false);
 
@@ -23,15 +25,16 @@
         return a.path ?? '';
     }
   });
-  const icon = { search_memory: '🔎', read_note: '📒', create_note: '📝', update_note: '📝', run_shell: '⌘', write_file: '✎', read_file: '📄', list_dir: '📁', search_files: '🔍', web_search: '🌐', web_fetch: '📰', fetch_url: '📰' };
+  const icon = { search_memory: 'search', read_note: 'notebook', create_note: 'pencil', update_note: 'pencil', run_shell: 'terminal', write_file: 'pencil', read_file: 'notebook', list_dir: 'notebook', search_files: 'search', web_search: 'globe', web_fetch: 'globe', fetch_url: 'globe' };
 </script>
 
 <div class="tool card" class:memory={isMemory}>
   <button class="head row" onclick={() => (open = !open)}>
-    <span class="ic">{icon[item.name] ?? '⚙'}</span>
+    <span class="ic"><Icon name={icon[item.name] ?? (item.name?.includes('__') ? 'plug' : 'wrench')} size={15} /></span>
     <span class="name">{isMemory ? 'memory lookup' : item.name?.includes('__') ? item.name.split('__').slice(1).join('__') : item.name}</span>
     <span class="sum mono grow">{summary}</span>
     <span class="tag {cls}">{status}</span>
+    <span class="chev" class:open><Icon name="chevronRight" size={14} /></span>
   </button>
   {#if isMemory && item.lookup?.hits?.length}
     <ul class="hits">
@@ -54,15 +57,19 @@
 </div>
 
 <style>
-  .tool { margin: 6px 0; overflow: hidden; }
-  .tool.memory { border-color: #4a3f6a; background: #1f1c2a; }
-  .head { width: 100%; background: none; border: none; border-radius: 0; padding: 7px 10px; gap: 8px; text-align: left; }
-  .ic { width: 18px; text-align: center; }
-  .name { font-weight: 600; font-size: 13px; }
-  .sum { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hits { margin: 0; padding: 0 12px 8px 38px; font-size: 13px; }
+  .tool { margin: 6px 0; overflow: hidden; background: var(--bg-2); }
+  .tool.memory { border-color: var(--think-line); background: var(--think-bg); }
+  .head { width: 100%; background: none; border: none; border-radius: 0; padding: 7px 10px 7px 12px; gap: 9px; text-align: left; }
+  .head:hover:not(:disabled) { background: var(--bg-3); border: none; }
+  .ic { color: var(--text-3); display: inline-flex; }
+  .memory .ic { color: var(--think); }
+  .name { font-weight: 600; font-size: 13px; font-family: var(--mono); }
+  .sum { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .chev { display: inline-flex; color: var(--text-3); transition: transform .15s; }
+  .chev.open { transform: rotate(90deg); }
+  .hits { margin: 0; padding: 0 12px 8px 36px; font-size: 13px; }
   .hits li { margin: 2px 0; }
-  .pad { padding: 0 12px 8px 38px; }
-  .detail { padding: 4px 12px 10px; border-top: 1px solid var(--line); }
-  pre { margin: 4px 0 0; padding: 8px; background: #0f0e12; border-radius: 6px; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
+  .pad { padding: 0 12px 8px 36px; }
+  .detail { padding: 6px 12px 10px; border-top: 1px solid var(--line); }
+  pre { margin: 4px 0 0; padding: 8px 10px; background: var(--bg-deep); border: 1px solid var(--line); border-radius: var(--radius); white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
 </style>

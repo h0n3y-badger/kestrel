@@ -97,9 +97,9 @@
 
 <style>
   .notes { display: flex; height: 100%; }
-  .list { width: 280px; flex: none; border-right: 1px solid var(--line); padding: 10px; background: var(--bg-2); }
-  .item { display: block; width: 100%; text-align: left; background: none; border: none; padding: 7px 9px; }
-  .item.active { background: var(--bg-4); }
+  .list { width: 280px; flex: none; border-right: 1px solid var(--line); padding: 12px 10px; background: var(--bg); }
+  .item { display: block; width: 100%; text-align: left; background: none; border: none; padding: 7px 10px; border-radius: var(--radius-lg); }
+  .item.active { background: var(--bg-3); }
   .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .editor { flex: 1; padding: 14px 20px; min-width: 0; }
   .title { font-size: 17px; font-weight: 600; }

@@ -7,6 +7,7 @@ export const app = $state({
   settings: null,
   models: [],
   modelsError: '',
+  modelsLoaded: false,
   snapshot: null,
   running: [],
   // Backend status (llama-server path/version, fit tool, Ollama reachability).
@@ -14,7 +15,26 @@ export const app = $state({
   ollamaVersion: '',
   ollamaDown: false,
   toast: '',
+  // Layout: sidebar open (else icon rail), chat Controls panel open.
+  sidebar: pref('kestrel.sidebar', '1') === '1',
+  controls: pref('kestrel.controls', '0') === '1',
+  // {id, title} after the sidebar renames a chat, so an open chat view keeps the new title.
+  chatTitleChanged: null,
 });
+
+function pref(key, dflt) {
+  try {
+    return localStorage.getItem(key) ?? dflt;
+  } catch {
+    return dflt;
+  }
+}
+
+export function savePref(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {}
+}
 
 export const isLlama = () => (app.settings?.backend ?? 'llamacpp') !== 'ollama';
 
@@ -24,6 +44,8 @@ export async function refreshModels() {
     app.modelsError = '';
   } catch (e) {
     app.modelsError = String(e);
+  } finally {
+    app.modelsLoaded = true;
   }
 }
 

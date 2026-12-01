@@ -377,12 +377,12 @@
 
 <style>
   .models { display: flex; height: 100%; }
-  .list { width: 320px; flex: none; border-right: 1px solid var(--line); padding: 10px; background: var(--bg-2); }
+  .list { width: 320px; flex: none; border-right: 1px solid var(--line); padding: 12px 10px; background: var(--bg); }
   .tabs { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .tabs button { flex: 1; border: none; border-radius: 0; background: var(--bg); }
   .tabs button.on { background: var(--bg-4); }
-  .item { display: block; text-align: left; background: none; border: 1px solid transparent; padding: 8px 9px; }
-  .item.active { background: var(--bg-4); border-color: var(--line); }
+  .item { display: block; text-align: left; background: none; border: 1px solid transparent; padding: 8px 10px; border-radius: var(--radius-lg); }
+  .item.active { background: var(--bg-3); border-color: var(--line-2); }
   .n { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detail { flex: 1; min-width: 0; }
   .inner { max-width: 960px; margin: 0 auto; padding: 18px 22px 40px; gap: 14px; }

@@ -2,6 +2,7 @@
   // "Tools" button under the conversation: switch tool groups and MCP servers
   // on/off for this chat. Unset = the app setting; stored in overrides.tools.
   import { app } from '../lib/state.svelte.js';
+  import Icon from '../lib/Icon.svelte';
 
   let { chat, modelInfo, onoverrides } = $props();
   let open = $state(false);
@@ -56,8 +57,8 @@
 <svelte:window onclick={outside} onkeydown={key} />
 
 <div class="tools" bind:this={root}>
-  <button class="ghost small" class:accent={changed} onclick={() => (open = !open)} aria-expanded={open} title="Tools this chat may use">
-    🛠 Tools {onCount}/{total}
+  <button class="pill" class:changed onclick={() => (open = !open)} aria-expanded={open} title="Tools this chat may use">
+    <Icon name="wrench" size={15} />Tools <span class="n">{onCount}/{total}</span>
   </button>
   {#if open}
     <div class="menu card col" role="menu">
@@ -88,9 +89,14 @@
 
 <style>
   .tools { position: relative; }
-  .accent { color: var(--accent-2); }
-  .menu { position: absolute; bottom: calc(100% + 6px); right: 0; width: 300px; padding: 10px 12px; gap: 6px; z-index: 40; box-shadow: 0 10px 30px #0008; }
-  .opt { gap: 8px; cursor: pointer; color: var(--text); font-size: 13px; }
+  .n { color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .changed, .changed .n { color: var(--accent); }
+  .menu {
+    position: absolute; bottom: calc(100% + 8px); left: 0; width: 310px; padding: 12px 14px; gap: 7px; z-index: 40;
+    background: var(--bg-2); border: 1px solid var(--line-2); border-radius: var(--radius-xl); box-shadow: var(--shadow);
+  }
+  .opt { gap: 9px; cursor: pointer; color: var(--text); font-size: 13px; padding: 3px 2px; border-radius: var(--radius); }
+  .opt:hover { background: var(--bg-3); }
   .warnline { color: var(--warn); }
   .mono { font-size: 12px; }
 </style>

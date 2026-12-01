@@ -170,5 +170,5 @@
   .wrap { flex-wrap: wrap; gap: 6px 12px; }
   code, pre { padding: 4px 8px; background: var(--bg); border-radius: 5px; margin: 0; }
   pre { white-space: pre-wrap; font-size: 12px; }
-  .bad { color: var(--bad, #e66); }
+  .bad { color: var(--bad); }
 </style>
