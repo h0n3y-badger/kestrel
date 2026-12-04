@@ -13,7 +13,7 @@
 
   const KINDS = ['cuda', 'rocm', 'vulkan', 'sycl', 'openvino'];
   const LABELS = { cuda: 'CUDA', rocm: 'ROCm', vulkan: 'Vulkan', sycl: 'SYCL', openvino: 'OpenVINO', metal: 'Metal', cpu: 'CPU', custom: 'Chosen devices' };
-  const SOURCES = { custom: 'custom path', local: 'local build', kestrel: 'installed by Kestrel', path: 'on PATH', ollama: "Ollama's copy" };
+  const SOURCES = { custom: 'custom path', local: 'local build', kestrel: 'installed by Kestrel', bundled: 'bundled', path: 'on PATH', ollama: "Ollama's copy" };
   const label = (k) => LABELS[k] ?? k.toUpperCase();
   const vram = (mib) => (mib / 1024).toFixed(1) + ' GB';
   // Runtimes are tens to hundreds of MB, so whole MB below 1 GB ("120 MB").

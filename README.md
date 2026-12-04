@@ -82,6 +82,13 @@ cargo build --release -p kestrel --features tauri/custom-protocol
 
 `packaging/kestrel.desktop` is a desktop entry for `/usr/local/bin/kestrel`.
 
+### Flatpak
+
+`packaging/flatpak/build.sh` builds a Flatpak with everything bundled
+(llama.cpp Vulkan + CPU, Node and uv for MCP servers, git and ripgrep for the
+shell tool); `--bundle` also writes a single installable `kestrel.flatpak`.
+CUDA builds install from Settings → Runtimes. See [docs/flatpak.md](docs/flatpak.md).
+
 ### llama-server
 
 Kestrel uses, in order: the path set in Settings,

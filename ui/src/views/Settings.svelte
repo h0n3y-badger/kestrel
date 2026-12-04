@@ -151,7 +151,7 @@
 
         <div class="sub col">
           <b>Shell sandbox</b>
-          <span class="faint small">bubblewrap: read-only filesystem, no network, private /tmp, /run hidden, no privilege escalation (doas/sudo are refused).</span>
+          <span class="faint small">bubblewrap (in the Flatpak: a portal sub-sandbox): read-only filesystem, no network, private /tmp, /run hidden, no privilege escalation (doas/sudo are refused).</span>
           <div class="grid3">
             <label>Working directory <input bind:value={s.shell.cwd} /></label>
             <label>Time limit (s) <input type="number" min="1" bind:value={s.shell.timeout_secs} /></label>

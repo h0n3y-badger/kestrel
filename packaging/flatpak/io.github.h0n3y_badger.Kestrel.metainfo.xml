@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.h0n3y_badger.Kestrel</id>
+  <name>Kestrel</name>
+  <summary>Run local language models with llama.cpp</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">io.github.h0n3y_badger.Kestrel.desktop</launchable>
+  <url type="homepage">https://github.com/h0n3y-badger/kestrel</url>
+  <description>
+    <p>
+      Kestrel is a desktop app for local models: it downloads GGUF models, fits them
+      to your GPU and RAM, and runs them with llama.cpp. Chats can use tools (sandboxed
+      shell, files, web search, MCP servers), notes and an agent harness.
+    </p>
+    <p>
+      The Flatpak bundles llama.cpp (Vulkan and CPU), Node.js and uv for MCP servers,
+      and git and ripgrep for the shell tool. CUDA and ROCm builds of llama.cpp can be
+      installed from Settings.
+    </p>
+  </description>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-04"/>
+  </releases>
+</component>

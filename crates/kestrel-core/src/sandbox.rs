@@ -9,8 +9,18 @@
 //! * denylisted secrets are masked (directories with an empty tmpfs, files with /dev/null);
 //! * no-new-privs is set, so setuid helpers (doas, sudo) can't elevate;
 //! * rlimits cap processes, memory and CPU time, and a wall-clock timeout kills it.
+//!
+//! In the Flatpak, bubblewrap can't run (no nested user namespaces), so the
+//! command runs in a portal sub-sandbox instead (`flatpak-spawn --sandbox
+//! --no-network`, see [`flatpak_plan`]) through the bundled `kestrel-sandbox`
+//! helper. Differences: only the runtime, `/app` (git, rg, node, python3) and
+//! the working/writable folders are visible rather than the whole filesystem;
+//! masks are Landlock rules, so a masked path's *name* still shows in listings
+//! and no new files can be created directly in a writable folder that holds a
+//! masked path (its subfolders are fine); `/tmp` has no size cap.
 
 use crate::tools::policy::Policy;
+use kestrel_sandbox::{Access, Spec};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -239,6 +249,10 @@ pub async fn run_in(cmd: &str, policy: &Policy, cfg: &ShellConfig, cwd: &Path, w
     check_command(cmd)?;
     let cwd = checked_cwd(policy, cwd)?;
     let writable = writable.map(|w| checked_writable(policy, w, &cwd)).transpose()?;
+    if crate::flatpak::is_flatpak() {
+        let plan = flatpak_plan(cmd, &cwd, policy, cfg, writable.as_deref(), &crate::flatpak::sandbox_helper())?;
+        return spawn_flatpak(plan, cfg).await;
+    }
     let args = bwrap_args_in(cmd, &cwd, policy, cfg, writable.as_deref());
     spawn(&args, cfg).await
 }
@@ -246,8 +260,176 @@ pub async fn run_in(cmd: &str, policy: &Policy, cfg: &ShellConfig, cwd: &Path, w
 pub async fn run(cmd: &str, policy: &Policy, cfg: &ShellConfig) -> Result<ShellOutput> {
     check_command(cmd)?;
     let cwd = checked_cwd(policy, Path::new(&cfg.cwd))?;
+    if crate::flatpak::is_flatpak() {
+        let plan = flatpak_plan(cmd, &cwd, policy, cfg, None, &crate::flatpak::sandbox_helper())?;
+        return spawn_flatpak(plan, cfg).await;
+    }
     let args = bwrap_args(cmd, &cwd, policy, cfg);
     spawn(&args, cfg).await
+}
+
+/// The portal passes every exposed folder as a file descriptor, and the session
+/// bus takes 16 per message; stdin, stdout and stderr use three.
+const MAX_FLATPAK_EXPOSED: usize = 12;
+
+/// A command for the Flatpak sub-sandbox: `flatpak-spawn` arguments plus a note
+/// for the model when masks limit writing.
+#[derive(Debug, Clone)]
+pub struct FlatpakPlan {
+    pub args: Vec<String>,
+    pub spec: Spec,
+    /// Writable folders that hold masked paths (no new files directly in them).
+    pub split_writable: Vec<PathBuf>,
+}
+
+/// Build the sub-sandbox for `cmd`: the working folder read-only, `writable`
+/// read-write (its `.git` and the parents of missing denylisted paths
+/// read-only, as with bubblewrap), denylisted paths inside them masked by the
+/// helper with Landlock. `cwd` and `writable` are already checked (canonical,
+/// not denylisted).
+pub fn flatpak_plan(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig, writable: Option<&Path>, helper: &Path) -> Result<FlatpakPlan> {
+    let mut expose: Vec<String> = Vec::new();
+    let mut paths: Vec<(PathBuf, Access)> = Vec::new();
+    let mut roots: Vec<&Path> = Vec::new();
+    // The portal mounts every read-write path before every read-only one, so a
+    // read-only working folder would cover a writable folder inside it. Then the
+    // working folder is mounted read-write and Landlock keeps it read-only
+    // except for the writable folder (so Landlock is required).
+    let ws_inside_cwd = writable.is_some_and(|w| w != cwd && w.starts_with(cwd));
+    if writable.is_none_or(|w| !cwd.starts_with(w)) {
+        let flag = if ws_inside_cwd { "--sandbox-expose-path" } else { "--sandbox-expose-path-ro" };
+        expose.push(format!("{flag}={}", cwd.display()));
+        paths.push((cwd.to_path_buf(), Access::Ro));
+        roots.push(cwd);
+    }
+    if let Some(w) = writable {
+        expose.push(format!("--sandbox-expose-path={}", w.display()));
+        paths.push((w.to_path_buf(), Access::Rw));
+        roots.push(w);
+        // Read-only mounts inside the writable one (deeper exposures win).
+        let mut ro: Vec<PathBuf> = missing_denied_under(w, policy).iter().filter_map(|p| existing_ancestor(p).map(Path::to_path_buf)).collect();
+        let git = w.join(".git");
+        if std::fs::symlink_metadata(&git).is_ok_and(|m| !m.file_type().is_symlink()) {
+            ro.push(git);
+        }
+        ro.sort();
+        ro.dedup();
+        expose.extend(ro.iter().map(|p| format!("--sandbox-expose-path-ro={}", p.display())));
+    }
+    if expose.len() > MAX_FLATPAK_EXPOSED {
+        bail!("too many protected paths to keep read-only inside {}; use a narrower folder", writable.unwrap_or(cwd).display());
+    }
+
+    // Masks: denylisted paths inside what is exposed, canonical (the helper
+    // matches them while walking the real tree).
+    let mut masks: Vec<PathBuf> = policy
+        .deny_literals()
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| roots.iter().any(|r| p.starts_with(r)))
+        .collect();
+    for r in &roots {
+        masks.extend(denied_files_under(r, policy, 20_000).into_iter().filter_map(|p| p.canonicalize().ok()));
+    }
+    masks.sort();
+    masks.dedup();
+    let mut split_writable: Vec<PathBuf> = Vec::new();
+    if let Some(w) = writable {
+        for m in masks.iter().filter(|m| m.starts_with(w)) {
+            split_writable.extend(m.ancestors().skip(1).take_while(|a| a.starts_with(w)).map(Path::to_path_buf));
+        }
+        split_writable.sort();
+        split_writable.dedup();
+    }
+    let require_landlock = !masks.is_empty() || ws_inside_cwd;
+    paths.extend(masks.into_iter().map(|m| (m, Access::None)));
+
+    let spec = Spec {
+        cmd: cmd.to_string(),
+        paths,
+        require_landlock,
+        max_tasks: system_task_count() + cfg.max_extra_processes,
+        max_memory_bytes: cfg.max_memory_mb * 1024 * 1024,
+        max_cpu_secs: cfg.timeout_secs + 5,
+    };
+    let mut args: Vec<String> = [
+        "--sandbox",
+        "--no-network",
+        "--clear-env",
+        "--env=PATH=/app/bin:/usr/bin:/bin",
+        "--env=LANG=C.UTF-8",
+        "--env=TERM=dumb",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.push(format!("--env=HOME={}", policy.home().display()));
+    args.push(format!("--directory={}", cwd.display()));
+    args.extend(expose);
+    args.push(helper.display().to_string());
+    args.push(serde_json::to_string(&spec)?);
+    Ok(FlatpakPlan { args, spec, split_writable })
+}
+
+/// Every task on the system (`/proc/loadavg`): the user's own can't be counted
+/// from inside a Flatpak, and RLIMIT_NPROC counts them all. An upper bound, so
+/// the limit never stops a normal command.
+fn system_task_count() -> u64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|t| t.split_whitespace().nth(3)?.split('/').nth(1)?.parse().ok())
+        .unwrap_or_else(user_task_count)
+}
+
+async fn spawn_flatpak(plan: FlatpakPlan, cfg: &ShellConfig) -> Result<ShellOutput> {
+    let mut c = tokio::process::Command::new("flatpak-spawn");
+    // stdin stays open while the command runs: the helper stops everything at its end.
+    c.args(&plan.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let started = Instant::now();
+    let mut child = c.spawn().context("starting flatpak-spawn")?;
+    let stdin = child.stdin.take();
+    let so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
+    let cap = cfg.max_output_bytes;
+    let fut = async { tokio::join!(read_capped(so, cap), read_capped(se, cap), child.wait()) };
+    let res = tokio::time::timeout(Duration::from_secs(cfg.timeout_secs), fut).await;
+    // Closing stdin makes the helper kill everything in the sub-sandbox; give it a
+    // moment before flatpak-spawn itself goes (killing that alone stops nothing).
+    drop(stdin);
+    match res {
+        Ok(((out, t1), (err, t2), status)) => {
+            let code = status.ok().and_then(|s| s.code());
+            let mut stderr = String::from_utf8_lossy(&err).into_owned();
+            if code != Some(0) && !plan.split_writable.is_empty() {
+                let dirs: Vec<String> = plan.split_writable.iter().map(|p| p.display().to_string()).collect();
+                stderr.push_str(&format!(
+                    "\n[kestrel] note: {} hold protected files, so new files can't be created directly in them (subfolders without protected files are fine)",
+                    dirs.join(", ")
+                ));
+            }
+            Ok(ShellOutput {
+                exit_code: code,
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr,
+                truncated: t1 || t2,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = child.start_kill();
+            Ok(ShellOutput {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: format!("killed after {} s timeout", cfg.timeout_secs),
+                truncated: false,
+                timed_out: true,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+    }
 }
 
 async fn spawn(args: &[String], cfg: &ShellConfig) -> Result<ShellOutput> {
@@ -391,6 +573,71 @@ mod tests {
             cfg.read_deny = d.iter().map(|s| s.to_string()).collect();
         }
         Policy::with_home(&cfg, home.to_path_buf()).unwrap()
+    }
+
+    fn spec_of(plan: &FlatpakPlan) -> Spec {
+        serde_json::from_str(plan.args.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn flatpak_plan_exposes_folders_and_masks_secrets() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("proj");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "SECRET").unwrap();
+        let p = rw_policy(&home, None, "~/proj");
+        let plan = flatpak_plan("ls", &home, &p, &ShellConfig::default(), Some(&ws), Path::new("/app/bin/kestrel-sandbox")).unwrap();
+        let a = &plan.args;
+        assert!(a.iter().any(|x| x == "--no-network") && a.iter().any(|x| x == "--sandbox") && a.iter().any(|x| x == "--clear-env"));
+        // The workspace is inside the working folder: both mounted read-write
+        // (a read-only parent would cover it), Landlock keeps the rest read-only.
+        assert!(a.contains(&format!("--sandbox-expose-path={}", home.display())));
+        assert!(a.contains(&format!("--sandbox-expose-path={}", ws.display())));
+        assert!(a.contains(&format!("--sandbox-expose-path-ro={}", ws.join(".git").display())));
+        assert!(a.contains(&format!("--directory={}", home.display())));
+        assert_eq!(a[a.len() - 2], "/app/bin/kestrel-sandbox");
+        let s = spec_of(&plan);
+        assert!(s.require_landlock);
+        assert!(s.paths.contains(&(home.join(".ssh"), Access::None)), "{:?}", s.paths);
+        assert!(s.paths.contains(&(home.join(".ssh/id_ed25519"), Access::None)), "{:?}", s.paths);
+        assert!(s.paths.contains(&(ws.clone(), Access::Rw)) && s.paths.contains(&(home.clone(), Access::Ro)));
+        assert!(plan.split_writable.is_empty(), "no masks inside the writable folder");
+        assert!(s.max_tasks > ShellConfig::default().max_extra_processes);
+    }
+
+    #[test]
+    fn flatpak_plan_cwd_inside_writable_and_split_note() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("proj");
+        std::fs::create_dir_all(ws.join("certs")).unwrap();
+        std::fs::write(ws.join("certs/server.key"), "k").unwrap();
+        let p = rw_policy(&home, None, "~/proj");
+        let plan = flatpak_plan("ls", &ws, &p, &ShellConfig::default(), Some(&ws), Path::new("/h")).unwrap();
+        assert!(!plan.args.iter().any(|x| x.starts_with("--sandbox-expose-path-ro=")), "{:?}", plan.args);
+        assert_eq!(plan.args.iter().filter(|x| x.starts_with("--sandbox-expose-path=")).count(), 1);
+        assert!(spec_of(&plan).paths.contains(&(ws.join("certs/server.key"), Access::None)));
+        assert_eq!(plan.split_writable, vec![ws.clone(), ws.join("certs")]);
+    }
+
+    #[test]
+    fn flatpak_plan_without_secrets_needs_no_landlock() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        let p = test_policy(&home);
+        let plan = flatpak_plan("ls", &home.join("docs"), &p, &ShellConfig::default(), None, Path::new("/h")).unwrap();
+        assert!(!spec_of(&plan).require_landlock);
+        assert!(plan.args.contains(&format!("--sandbox-expose-path-ro={}", home.join("docs").display())));
+        // Side by side (neither inside the other): plain read-only + read-write mounts.
+        std::fs::create_dir_all(home.join("proj")).unwrap();
+        let p = rw_policy(&home, None, "~/proj");
+        let plan = flatpak_plan("ls", &home.join("docs"), &p, &ShellConfig::default(), Some(&home.join("proj")), Path::new("/h")).unwrap();
+        assert!(plan.args.contains(&format!("--sandbox-expose-path-ro={}", home.join("docs").display())));
+        assert!(plan.args.contains(&format!("--sandbox-expose-path={}", home.join("proj").display())));
+        assert!(!spec_of(&plan).require_landlock);
     }
 
     #[test]

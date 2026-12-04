@@ -1,0 +1,166 @@
+# Kestrel as a Flatpak, with everything it can use bundled:
+#   - llama.cpp (Vulkan + every CPU variant, GGML_BACKEND_DL) as the default runtime,
+#   - Node.js (node/npm/npx) and uv/uvx, so stdio MCP servers start without host installs,
+#   - git and ripgrep for the agent's shell tool,
+#   - kestrel-search (web search MCP server) and kestrel-sandbox (the shell tool's helper).
+# CUDA/ROCm builds are installed from Settings -> Runtimes at run time (official ggml-org
+# builds into the app's data folder); the NVIDIA GL extension supplies libcuda/libnvidia-ml.
+#
+# Build: packaging/flatpak/build.sh (see docs/flatpak.md). The kestrel module builds with
+# network access (crates.io, npm), which is fine locally; Flathub would need generated
+# offline sources (flatpak-cargo-generator / flatpak-node-generator) instead.
+
+id: io.github.h0n3y_badger.Kestrel
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node24
+command: kestrel
+build-options:
+  no-debuginfo: true   # no .Debug extension for local installs and bundles
+  strip: true          # no-debuginfo alone would ship the symbols
+
+finish-args:
+  - --share=ipc
+  - --share=network          # model downloads, web search, Ollama/Tor on localhost
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri             # GPUs, including /dev/nvidia* for CUDA
+  - --filesystem=home        # workspaces and models; Kestrel's own denylist still applies
+  - --filesystem=/var/lib/ollama:ro   # Ollama's model store (GGUF blobs used in place)
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/man
+  - /share/doc
+  - '*.a'
+
+modules:
+  # Header-only, needed to build ggml-vulkan; not shipped.
+  - name: spirv-headers
+    buildsystem: cmake-ninja
+    cleanup: ['*']
+    sources:
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-Headers.git
+        tag: vulkan-sdk-1.4.357.0
+        commit: 29981f65241605e08b0ede4cfeb999fe3b723c6a
+
+  # llama.cpp: one build that loads its backends at run time. Installed as a
+  # self-contained folder (binaries and libraries side by side), which is the
+  # layout Kestrel's runtime picker expects.
+  - name: llama-cpp
+    buildsystem: simple
+    build-commands:
+      - >-
+        cmake -S . -B build -G Ninja
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_PREFIX_PATH=/app
+        -DBUILD_SHARED_LIBS=ON
+        -DGGML_NATIVE=OFF
+        -DGGML_BACKEND_DL=ON
+        -DGGML_CPU_ALL_VARIANTS=ON
+        -DGGML_VULKAN=ON
+        -DGGML_CCACHE=OFF
+        -DLLAMA_BUILD_TESTS=OFF
+        -DLLAMA_BUILD_EXAMPLES=OFF
+        -DLLAMA_BUILD_TOOLS=ON
+        -DLLAMA_BUILD_SERVER=ON
+        -DLLAMA_BUILD_UI=OFF
+        -DLLAMA_USE_PREBUILT_UI=OFF
+        -DLLAMA_CONNECT=OFF
+        -DLLAMA_BUILD_NUMBER=12992
+        -DLLAMA_BUILD_COMMIT=a274a39
+      - cmake --build build
+      - install -d /app/llama.cpp/bin
+      - install -m755 build/bin/llama-server build/bin/llama-fit-params /app/llama.cpp/bin/
+      - cp -a build/bin/*.so* /app/llama.cpp/bin/
+      - install -Dm644 LICENSE /app/share/licenses/io.github.h0n3y_badger.Kestrel/llama.cpp-LICENSE
+    sources:
+      - type: archive
+        url: https://github.com/ggml-org/llama.cpp/archive/a274a3948fa5c917d54a3f28fe8af74bca513688.tar.gz
+        dest-filename: llama.cpp-b12992.tar.gz
+        sha256: d331c27a5049adea37ad2934204775dbc166501f8bbce949d29638827a985b6a
+
+  # git for the shell tool (the runtime has none).
+  - name: git
+    buildsystem: simple
+    build-commands:
+      - make -j${FLATPAK_BUILDER_N_JOBS} prefix=/app NO_TCLTK=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=YesPlease all
+      - make prefix=/app NO_TCLTK=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=YesPlease install
+    cleanup:
+      - /share/gitweb
+      - /share/git-gui
+      - /share/gitk
+      - /share/perl5
+    sources:
+      - type: archive
+        url: https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+        sha256: f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+
+  - name: ripgrep
+    buildsystem: simple
+    only-arches: [x86_64]
+    build-commands:
+      - install -Dm755 rg /app/bin/rg
+      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.h0n3y_badger.Kestrel/ripgrep-LICENSE-MIT
+    sources:
+      - type: archive
+        url: https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz
+        sha256: 54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0
+
+  # uv/uvx: runs Python MCP servers (`uvx some-server`) with the runtime's python3
+  # or a Python uv downloads itself.
+  - name: uv
+    buildsystem: simple
+    only-arches: [x86_64]
+    build-commands:
+      - install -Dm755 uv uvx -t /app/bin/
+    sources:
+      - type: archive
+        url: https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-musl.tar.gz
+        sha256: 926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
+
+  # Node.js from the SDK extension, whole (npm and npx included), for `npx` MCP servers.
+  - name: node
+    buildsystem: simple
+    build-commands:
+      - install -d /app/node
+      - cp -a /usr/lib/sdk/node24/bin /usr/lib/sdk/node24/lib /app/node/
+      - for b in node npm npx; do ln -sf ../node/bin/$b /app/bin/$b; done
+
+  - name: kestrel
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node24/bin
+      env:
+        CARGO_HOME: /run/build/kestrel/cargo-home
+        npm_config_nodedir: /usr/lib/sdk/node24
+        npm_config_cache: /run/build/kestrel/npm-cache
+      build-args:
+        - --share=network
+    build-commands:
+      - npm --prefix ui ci --no-audit --no-fund
+      - npm --prefix ui run build
+      - cargo build --release --locked -p kestrel --features tauri/custom-protocol
+      - cargo build --release --locked -p kestrel-search -p kestrel-sandbox
+      - install -Dm755 target/release/kestrel target/release/kestrel-search target/release/kestrel-sandbox -t /app/bin/
+      - install -Dm644 packaging/flatpak/io.github.h0n3y_badger.Kestrel.desktop -t /app/share/applications/
+      - install -Dm644 packaging/flatpak/io.github.h0n3y_badger.Kestrel.metainfo.xml -t /app/share/metainfo/
+      - install -Dm644 src-tauri/icons/icon.png /app/share/icons/hicolor/128x128/apps/io.github.h0n3y_badger.Kestrel.png
+      - install -Dm644 LICENSE /app/share/licenses/io.github.h0n3y_badger.Kestrel/LICENSE
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - ui/node_modules
+          - ui/dist
+          - .git
+          - .claude
+          - bench
+          - crates/kestrel-core/.sandbox-test*

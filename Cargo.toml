@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kestrel-core", "crates/kestrel-search", "src-tauri"]
+members = ["crates/kestrel-core", "crates/kestrel-sandbox", "crates/kestrel-search", "src-tauri"]
 
 [workspace.package]
 edition = "2024"

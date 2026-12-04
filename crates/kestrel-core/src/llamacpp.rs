@@ -36,7 +36,9 @@ pub fn find_server(configured: &str) -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     let mut cands = Vec::new();
-    if let Some(h) = dirs::home_dir() {
+    if crate::flatpak::is_flatpak() {
+        cands.push(PathBuf::from(crate::flatpak::BUNDLED_LLAMA_SERVER));
+    } else if let Some(h) = dirs::home_dir() {
         cands.push(h.join(".local/opt/llama.cpp-kestrel/bin/llama-server"));
     }
     if let Some(path) = std::env::var_os("PATH") {

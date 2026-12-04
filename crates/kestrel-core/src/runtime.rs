@@ -3,7 +3,8 @@
 //! A *runtime* is one `llama-server` install. Kestrel finds them all:
 //! - Kestrel-managed: official ggml-org builds installed from Settings into
 //!   `<data dir>/runtimes/<tag>-<variant>/` (CPU, Vulkan, CUDA, ROCm, SYCL, ...),
-//! - a local build in `~/.local/opt/llama.cpp-kestrel/bin`,
+//! - a local build in `~/.local/opt/llama.cpp-kestrel/bin` (not in a Flatpak),
+//! - in the Flatpak, the bundled build in `/app/llama.cpp/bin` (Vulkan + CPU),
 //! - `llama-server` on PATH,
 //! - Ollama's bundled copy, one runtime per backend folder (`cuda_v13`, `vulkan`, ...),
 //! - a custom path from Settings.
@@ -17,7 +18,7 @@
 //! Opinionated defaults: Auto picks the best backend present
 //! (CUDA > ROCm > Vulkan > SYCL > OpenVINO > CPU) and, among runtimes that offer
 //! it, an explicit custom path, then a local build, then Kestrel-managed (newest
-//! first), then PATH, then Ollama's.
+//! first), then the Flatpak's bundled build, then PATH, then Ollama's.
 
 use crate::settings::AppSettings;
 use anyhow::{Context, Result, bail};
@@ -150,9 +151,10 @@ impl Runtime {
 
     fn source_rank(&self) -> u32 {
         match self.source.as_str() {
-            "custom" => 5,
-            "local" => 4,
-            "kestrel" => 3,
+            "custom" => 6,
+            "local" => 5,
+            "kestrel" => 4,
+            "bundled" => 3,
             "path" => 2,
             _ => 1,
         }
@@ -220,8 +222,12 @@ fn candidates(s: &AppSettings) -> Vec<Candidate> {
     if !s.llama_server.trim().is_empty() {
         add(plain(expand(&s.llama_server), "Custom llama-server".into(), "custom"));
     }
-    if let Some(h) = dirs::home_dir() {
+    // A local build links against the host's libraries, which a Flatpak doesn't have.
+    if let Some(h) = dirs::home_dir().filter(|_| !crate::flatpak::is_flatpak()) {
         add(plain(h.join(".local/opt/llama.cpp-kestrel/bin/llama-server"), "Local build (~/.local/opt/llama.cpp-kestrel)".into(), "local"));
+    }
+    if crate::flatpak::is_flatpak() {
+        add(plain(PathBuf::from(crate::flatpak::BUNDLED_LLAMA_SERVER), "Bundled llama.cpp (Vulkan + CPU)".into(), "bundled"));
     }
     if let Ok(rd) = std::fs::read_dir(runtimes_dir()) {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();

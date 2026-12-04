@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kestrel
+GenericName=Local LLM chat
+Comment=Run local models with llama.cpp: chat, tools, notes, memory planner
+Exec=kestrel
+Icon=io.github.h0n3y_badger.Kestrel
+Terminal=false
+Categories=Development;
+Keywords=LLM;AI;llama;GGUF;chat;
+StartupWMClass=kestrel

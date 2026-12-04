@@ -2,3 +2,5 @@ target/
 node_modules/
 ui/dist/
 __pycache__/
+packaging/flatpak/kestrel.flatpak
+.flatpak-builder/

@@ -8,6 +8,7 @@ pub mod disk;
 pub mod downloads;
 pub mod engine;
 pub mod fetch;
+pub mod flatpak;
 pub mod gguf;
 pub mod guard;
 pub mod hf_auth;

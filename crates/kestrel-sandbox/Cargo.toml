@@ -1,0 +1,15 @@
+[package]
+name = "kestrel-sandbox"
+description = "Shell-tool helper for Kestrel's Flatpak: Landlock masks, limits and cleanup inside a flatpak-spawn sandbox"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+landlock = "0.4"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
