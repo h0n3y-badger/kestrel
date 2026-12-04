@@ -14,7 +14,7 @@ const MAX_MATCHES: usize = 200;
 const MAX_SEARCH_FILE: u64 = 2 * 1024 * 1024;
 const MAX_SEARCH_FILES: usize = 20_000;
 
-fn is_binary(bytes: &[u8]) -> bool {
+pub(super) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)
 }
 
@@ -52,6 +52,24 @@ pub fn list_dir(policy: &Policy, raw: &str, cwd: &Path) -> Result<String> {
     Ok(out)
 }
 
+/// How read_file shows a line: `00012| text`. Zero-padded with a clear
+/// separator: with a right-aligned number ("   12  text") small models drop the
+/// digits but keep the padding, and their edit_file text gains indentation.
+pub fn numbered(n: usize, line: &str) -> String {
+    format!("{n:05}| {line}")
+}
+
+/// Line number and text of a line in read_file's format (or the older
+/// `   12  text` / tab forms models sometimes produce). None for other lines.
+pub fn split_numbered(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).filter(|d| *d > 0)?;
+    let n = t[..digits].parse().ok()?;
+    let rest = &t[digits..];
+    let text = ["| ", "|", "  ", "\t"].iter().find_map(|sep| rest.strip_prefix(sep))?;
+    Some((n, text))
+}
+
 pub fn read_file(policy: &Policy, raw: &str, cwd: &Path, offset_line: usize, max_lines: usize) -> Result<String> {
     let path = policy.check_read(raw, cwd)?;
     if path.is_dir() {
@@ -68,9 +86,20 @@ pub fn read_file(policy: &Policy, raw: &str, cwd: &Path, offset_line: usize, max
     let lines: Vec<&str> = text.lines().collect();
     let start = offset_line.saturating_sub(1).min(lines.len());
     let end = (start + max_lines).min(lines.len());
-    let mut out = String::new();
+    // Which file this is: parallel results aren't labelled in every chat
+    // template (gpt-oss's), and two read_file results look alike otherwise.
+    let shown = crate::engine::display_path(&path, policy.home());
+    let total = if len > MAX_READ_BYTES { format!("{}+", lines.len()) } else { lines.len().to_string() };
+    let mut out = if lines.is_empty() {
+        format!("{shown} is empty\n")
+    } else if start >= end {
+        format!("{shown}: no lines from {offset_line} on (the file has {total} lines)\n")
+    } else {
+        format!("{shown}, lines {}–{end} of {total}:\n", start + 1)
+    };
     for (i, l) in lines[start..end].iter().enumerate() {
-        let _ = writeln!(out, "{:>5}  {l}", start + i + 1);
+        out.push_str(&numbered(start + i + 1, l));
+        out.push('\n');
     }
     if end < lines.len() || len > MAX_READ_BYTES {
         let _ = writeln!(out, "… truncated (file has {} bytes; read more with offset_line={})", len, end + 1);
@@ -154,14 +183,24 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
 
 pub fn prepare_write(policy: &Policy, raw: &str, cwd: &Path, content: &str) -> Result<PendingWrite> {
     let path = policy.check_write(raw, cwd)?;
-    let (existed, old, old_hash) = match std::fs::read(&path) {
-        Ok(b) => {
-            if is_binary(&b) {
+    let old = std::fs::read(&path).ok();
+    pending_write(path, old.as_deref(), content)
+}
+
+/// The pending write of `content` to `path` (already checked with
+/// `Policy::check_write`), given the file's bytes as they were read (`None` =
+/// the file doesn't exist). The commit is refused if the file no longer has
+/// exactly these bytes, so a caller that derived `content` from `old` can't
+/// silently overwrite a change made in between.
+pub(super) fn pending_write(path: PathBuf, old: Option<&[u8]>, content: &str) -> Result<PendingWrite> {
+    let (existed, old, old_hash) = match old {
+        Some(b) => {
+            if is_binary(b) {
                 bail!("refusing to overwrite binary file {}", path.display());
             }
-            (true, String::from_utf8_lossy(&b).into_owned(), Some(hash_bytes(&b)))
+            (true, String::from_utf8_lossy(b).into_owned(), Some(hash_bytes(b)))
         }
-        Err(_) => (false, String::new(), None),
+        None => (false, String::new(), None),
     };
     let diff = unified_diff(&old, content, &path.display().to_string());
     Ok(PendingWrite { path, existed, diff, new_content: content.to_string(), old_hash })

@@ -6,7 +6,7 @@
 # so your own chats, notes and settings are never touched. No window is shown.
 set -u
 cd "$(dirname "$0")/.."
-all="models chat tools memory loop downloads web"
+all="models chat tools memory loop downloads web harness noautoload"
 [ $# -gt 0 ] || set -- $all
 npm --prefix ui run build >/dev/null 2>&1 || { echo "ui build failed"; exit 1; }
 cargo build -q -p kestrel --features tauri/custom-protocol || exit 1

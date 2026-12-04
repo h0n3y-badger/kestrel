@@ -3,6 +3,7 @@
   import { api, listen } from '../lib/api.js';
   import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
   import { gb, bytes, rate, duration } from '../lib/format.js';
+  import HfTokenCard from './HfTokenCard.svelte';
 
   let source = $state('ollama'); // ollama | hf
   let query = $state('');
@@ -102,6 +103,7 @@
     <input class="grow" placeholder={source === 'ollama' ? 'Search models, e.g. qwen3, gemma, coder' : 'Search GGUF repos, e.g. Qwen3 8B'} bind:value={query} onkeydown={(e) => e.key === 'Enter' && search()} />
     <button class="primary" onclick={search} disabled={searching}>{searching ? 'Searching…' : 'Search'}</button>
   </div>
+  {#if source === 'hf' && isLlama()}<HfTokenCard compact />{/if}
   {#if error}<div class="error-box">{error}</div>{/if}
 
   <div class="panes row grow">

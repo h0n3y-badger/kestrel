@@ -1,6 +1,9 @@
 //! Tools the model can call. Every call goes through the engine, which applies the
 //! approval rules and writes the audit log.
 
+pub mod calc;
+pub mod edit;
+pub mod find;
 pub mod fs;
 pub mod memory;
 pub mod policy;
@@ -20,7 +23,7 @@ pub enum Gate {
 
 pub fn gate(tool: &str) -> Gate {
     match tool {
-        "write_file" | "run_shell" | "create_note" | "update_note" => Gate::Approve,
+        "write_file" | "edit_file" | "run_shell" | "create_note" | "update_note" | "append_note" => Gate::Approve,
         _ => Gate::Auto,
     }
 }
@@ -46,6 +49,12 @@ pub fn definitions(s: &AppSettings) -> Vec<Value> {
             json!({"id": {"type": "integer"}}),
             &["id"],
         ));
+        t.push(func(
+            "list_notes",
+            "List the user's notes, most recently changed first (pinned first): id, title, date.",
+            json!({"limit": {"type": "integer", "description": "how many (default 30, max 200)"}}),
+            &[],
+        ));
     }
     if s.tools_notes_write {
         t.push(func(
@@ -59,6 +68,12 @@ pub fn definitions(s: &AppSettings) -> Vec<Value> {
             "Replace the body (and optionally the title) of an existing note. The user must approve it.",
             json!({"id": {"type": "integer"}, "body": {"type": "string"}, "title": {"type": "string"}}),
             &["id", "body"],
+        ));
+        t.push(func(
+            "append_note",
+            "Add text to the end of an existing note (keeps what is there). The user must approve it.",
+            json!({"id": {"type": "integer"}, "text": {"type": "string", "description": "markdown to append"}}),
+            &["id", "text"],
         ));
     }
     if s.tools_fs_read {
@@ -83,13 +98,42 @@ pub fn definitions(s: &AppSettings) -> Vec<Value> {
                    "glob": {"type": "string", "description": "optional filename filter like *.rs"}}),
             &["path", "query"],
         ));
+        t.push(func(
+            "find_files",
+            "Find files by name with a glob pattern (e.g. **/*.rs, src/**/test_*.py, Cargo.toml). Honours .gitignore.",
+            json!({"pattern": {"type": "string"}, "path": {"type": "string", "description": "directory to search (default: the workspace)"}}),
+            &["pattern"],
+        ));
     }
     if s.tools_fs_write {
         t.push(func(
+            "edit_file",
+            "Change an existing file by replacing an exact piece of its text. old_text must match the file exactly (copy it from read_file, without the 00012| prefixes) and be unique unless replace_all is true. An empty old_text adds new_text at the end of the file. The user approves each edit after seeing a diff.",
+            json!({"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"},
+                   "replace_all": {"type": "boolean", "description": "replace every occurrence"}}),
+            &["path", "old_text", "new_text"],
+        ));
+        t.push(func(
             "write_file",
-            "Create or overwrite a text file with the full new content. Only allowed inside directories the user allowlisted, and the user must approve each write after seeing a diff.",
+            "Create a new file, or overwrite one with completely new content. For changes to an existing file use edit_file. Only allowed inside directories the user allowlisted, and the user must approve each write after seeing a diff.",
             json!({"path": {"type": "string"}, "content": {"type": "string"}}),
             &["path", "content"],
+        ));
+    }
+    if s.tools_core {
+        t.push(func(
+            "update_plan",
+            "Show the user a checklist of the steps for a multi-step task and keep it current. Send the whole list each time; exactly one step in_progress while working.",
+            json!({"steps": {"type": "array", "items": {"type": "object", "properties": {
+                "step": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}},
+                "required": ["step", "status"]}}}),
+            &["steps"],
+        ));
+        t.push(func(
+            "calculate",
+            "Evaluate an arithmetic expression exactly: + - * / % ^, parentheses, sqrt, ln, log, sin, cos (radians), min, max, round, gcd, factorial (n!), pi, e. Big integers are exact. No variables or units: write the numbers in.",
+            json!({"expression": {"type": "string"}}),
+            &["expression"],
         ));
     }
     if s.tools_web {

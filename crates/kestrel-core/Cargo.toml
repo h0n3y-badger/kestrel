@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 dirs.workspace = true
+flate2 = "1"
 futures-util.workspace = true
 globset.workspace = true
 kestrel-search = { path = "../kestrel-search" }
@@ -15,13 +17,16 @@ libc.workspace = true
 ignore.workspace = true
 nvml-wrapper.workspace = true
 regex.workspace = true
+ring = "0.17"
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+tar = "0.4"
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
+zeroize = "1"

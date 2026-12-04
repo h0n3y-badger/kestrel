@@ -3,7 +3,7 @@
 // the report file and exits (0 = all checks passed). Run via tools/autotest.sh.
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
-import { loadChats } from '../lib/chats.svelte.js';
+import { loadChats, openChat } from '../lib/chats.svelte.js';
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -95,12 +95,82 @@ async function answerApproval(approve) {
 }
 
 const scenarios = {
+  // Opening the app, starting a draft, opening or switching chats, picking a model,
+  // typing and browsing Models load nothing; the first send does (with a "Loading"
+  // banner). Uses a tiny Hugging Face GGUF downloaded into the test's own directory.
+  async noautoload(dataDir) {
+    const idle = async (what) => {
+      await sleep(2500);
+      const ps = await invoke('running_models');
+      await check(`${what}: no model loaded`, ps.length === 0 && !$('.banner.info'), JSON.stringify(ps.map((p) => p.name)));
+    };
+    await idle('app start');
+    await setSettings(() => ({ models_dir: `${dataDir}/models` }));
+    await tab('Get models');
+    click('Hugging Face GGUF');
+    fill($('.searchbar input'), 'SmolLM2-135M-Instruct-GGUF');
+    click('Search');
+    (await until('tiny HF repo', () => $$('.res').find((r) => /SmolLM2-135M-Instruct-GGUF/i.test(r.textContent)), 30000)).click();
+    const row = await until('tiny quant row', () => $$('tr').find((r) => /:Q4_K_M/.test(r.textContent) && r.querySelector('button')), 30000);
+    const dlName = row.querySelector('td').textContent;
+    click(row.querySelector('button'));
+    await until('HF download to finish', () => $$('.dl .drow').find((r) => r.textContent.includes(dlName) && r.textContent.includes('done')), 300000);
+    await emit('models_changed');
+    const model = (await until('tiny model in library', async () => (await invoke('list_models')).find((m) => m.source === 'kestrel' && /SmolLM2-135M/i.test(m.name)), 15000)).name;
+    await idle('after download');
+
+    await tab('Models');
+    (await until('model in Models list', () => $$('.item').find((b) => b.querySelector('.n')?.textContent === model), 15000)).click();
+    await until('memory plan', () => $('.mem .summary'), 30000).catch(() => {});
+    await idle('Models view with the model selected');
+
+    await newChat(model);
+    await idle('new draft chat');
+    await check('chat header offers Load', !!btn('Load') && !btn('Unload'));
+    fill($('.composer textarea'), 'typing without sending');
+    await idle('typing in the composer');
+    fill($('.composer textarea'), '');
+
+    const a = await invoke('create_chat', { model });
+    const b = await invoke('create_chat', { model });
+    await loadChats();
+    openChat(a.id);
+    await idle('opening a past chat');
+    openChat(b.id);
+    await idle('switching chats');
+    const trigger = await until('model picker', () => $('.picker .trigger'));
+    trigger.click();
+    (await until('model in the picker', () => $$('.picker .opt').find((o) => o.dataset.model === model))).click();
+    await idle('picking the model in the picker');
+
+    // The first send loads it, and says so.
+    let sawLoading = false;
+    const obs = new MutationObserver(() => {
+      if (/Loading/.test($('.banner.info')?.textContent ?? '')) sawLoading = true;
+    });
+    obs.observe(document.body, { subtree: true, childList: true, characterData: true });
+    await send('Say hi.');
+    obs.disconnect();
+    const ps = await invoke('running_models');
+    await check('first send loads the model', ps.some((p) => p.name === model), JSON.stringify(ps.map((p) => p.name)));
+    await check('first send shows a Loading banner', sawLoading);
+    await until('Unload button', () => btn('Unload'), 10000);
+    click('Unload');
+    await until('model unloaded', async () => (await invoke('running_models')).length === 0, 30000);
+    openChat(a.id);
+    await idle('switching chats after unloading');
+    await invoke('delete_model', { name: model });
+  },
+
   // Chat-screen controls: unload/load button, model settings dialog, per-chat
   // tool switches (and the engine refusing a turned-off tool), chat deletion.
   async chatctl() {
     await newChat();
     await check('New chat opens a draft (no chat stored yet)', (await invoke('list_chats')).length === 0);
-    await until('Unload button', () => btn('Unload'), 60000);
+    // Nothing loads until a send or the Load button.
+    await until('Load button', () => btn('Load'));
+    click('Load');
+    await until('Unload button', () => btn('Unload'), 120000);
     click('Unload');
     await until('model unloaded', async () => !(await invoke('running_models')).some((r) => r.name === MODEL), 30000);
     await until('Load button', () => btn('Load'));
@@ -122,13 +192,15 @@ const scenarios = {
     await check('model settings dialog saves per-model settings', ms?.kv_type === 'q8_0', JSON.stringify(ms?.kv_type));
     await invoke('save_model_settings', { name: MODEL, settings: { ...ms, kv_type: kvBefore || null } });
 
+    const [, onBefore, groups] = /(\d+)\/(\d+)/.exec(btn('Tools').textContent);
+    const want = `${onBefore - 1}/${groups}`;
     click('Tools');
     const menu = await until('tools menu', () => $('.tools .menu'));
     const web = [...menu.querySelectorAll('label')].find((l) => l.textContent.includes('Web search')).querySelector('input');
     await check('web search on by default', web.checked);
     click(web);
-    await until('tools button to count 5/6', () => btn('Tools').textContent.includes('5/6'), 5000).catch(() => {});
-    await check('turning a tool off shows on the Tools button', btn('Tools').textContent.includes('5/6'), btn('Tools').textContent.trim());
+    await until(`tools button to count ${want}`, () => btn('Tools').textContent.includes(want), 5000).catch(() => {});
+    await check('turning a tool off shows on the Tools button', btn('Tools').textContent.includes(want), btn('Tools').textContent.trim());
     document.body.click();
     await sleep(200);
     await send('Use the web_search tool to look up the current Linux kernel version, then answer in one line.');
@@ -309,7 +381,8 @@ const scenarios = {
     const allowed = `${dataDir}/allowed`;
     const outside = `${dataDir}/outside`;
     await invoke('autotest_report', { text: `dirs ${allowed} ${outside}` });
-    await setSettings((s) => ({ policy: { ...s.policy, write_allow: [allowed] }, shell: { ...s.shell, cwd: dataDir } }));
+    // The bare tool machinery: plain mode offers every tool group (chat mode has no files).
+    await setSettings((s) => ({ policy: { ...s.policy, write_allow: [allowed] }, shell: { ...s.shell, cwd: dataDir }, harness: { ...s.harness, default_mode: 'plain' } }));
     await newChat();
     // Allowed write: dialog shows path + diff, approve once.
     const p = send(`Use the write_file tool to create ${allowed}/hello.txt containing exactly: hello from kestrel`);
@@ -363,7 +436,8 @@ const scenarios = {
   },
 
   async loop() {
-    await setSettings((s) => ({ tools_fs_read: false, tools_fs_write: false, tools_memory: false, tools_notes_write: false, shell: { ...s.shell, enabled: false } }));
+    // The bare model: the harness prompt keeps models from looping on request.
+    await setSettings((s) => ({ tools_fs_read: false, tools_fs_write: false, tools_memory: false, tools_notes_write: false, shell: { ...s.shell, enabled: false }, harness: { ...s.harness, default_mode: 'plain' } }));
     await newChat();
     const off = $$('.seg button').find((b) => b.textContent === 'off');
     if (off) off.click();
@@ -373,6 +447,123 @@ const scenarios = {
     await send('Write the sentence "I am checking the configuration file again." 300 times in a row, one per line, no other text.');
     const stop = $('.notice.stop')?.textContent ?? '';
     await check('runaway loop stopped with visible message', stop.includes('stopped: repetition detected'), stop);
+  },
+
+  // Harness: per-chat mode (picked on the draft, stored with the first message,
+  // switched later), the mode layer in the Tools menu, the workspace (check,
+  // "Allow writes here"), the system-prompt preview, pinned notes in the prompt,
+  // and the context meter.
+  async harness(dataDir) {
+    const allowed = `${dataDir}/allowed`;
+    const outside = `${dataDir}/outside`;
+    await setSettings((s) => ({ policy: { ...s.policy, write_allow: [allowed] } }));
+    const modes = await invoke('harness_modes');
+    await check('built-in modes listed', ['chat', 'research', 'code', 'notes', 'plain'].every((id) => modes.some((m) => m.id === id && m.builtin)), modes.map((m) => m.id).join(','));
+    const codePrompt = (modes.find((m) => m.id === 'code')?.prompt ?? '').trim().slice(0, 60);
+
+    const pickMode = async (id) => {
+      click(await until('mode button', () => $('.modes .pill')));
+      click(await until(`${id} in the mode menu`, () => $(`.modes .opt[data-mode="${id}"]`)));
+      await until(`mode menu to close`, () => !$('.modes .menu'), 3000);
+      await sleep(500);
+    };
+
+    // Draft: pick Research before the first message.
+    await newChat();
+    await check('a new chat starts in the default mode', $('.modes .pill')?.textContent.trim() === 'Chat', $('.modes .pill')?.textContent.trim());
+    await pickMode('research');
+    await check('mode button shows the picked mode', $('.modes .pill')?.textContent.trim() === 'Research', $('.modes .pill')?.textContent.trim());
+    const off = $$('.seg button').find((b) => b.textContent === 'off');
+    if (off) off.click();
+    await sleep(300);
+    await send('Reply with just the word OK. Do not use any tools.');
+    const chats = await invoke('list_chats');
+    const chatId = chats[0]?.id;
+    let view = await invoke('get_chat', { id: chatId });
+    await check('mode picked on the draft is stored with the first message', view.chat.overrides?.mode === 'research' && (view.mode ?? 'research') === 'research', JSON.stringify({ overrides: view.chat.overrides, mode: view.mode }));
+
+    // Context meter after a reply.
+    const meterText = await until('context meter', () => $('.ctxm .meter')?.textContent.trim(), 10000).catch(() => '');
+    const cc = await invoke('chat_context', { chatId });
+    await check('context meter shows used / limit', /\d.*\/\s*\d/.test(meterText) && cc.used > 0 && cc.limit > 0, `${meterText} · ${JSON.stringify(cc)}`);
+
+    // Switch the stored chat to Code.
+    await pickMode('code');
+    view = await invoke('get_chat', { id: chatId });
+    await check('switching mode persists on the chat', view.chat.overrides?.mode === 'code' && (view.mode ?? 'code') === 'code', JSON.stringify({ overrides: view.chat.overrides, mode: view.mode }));
+    const chip = $('.wschip .pill');
+    await check('Code mode shows the workspace chip (none set yet)', !!chip && chip.classList.contains('missing'), chip?.textContent.trim() ?? 'no chip');
+
+    // The Tools menu shows switches inherited from the mode.
+    click('Tools');
+    const menu = await until('tools menu', () => $('.tools .menu'));
+    const fsWrite = menu.querySelector('label[data-group="fs_write"]');
+    await check('Tools menu: Write files on, from the Code mode', fsWrite?.querySelector('input').checked && fsWrite.querySelector('.src')?.textContent.trim() === 'code', fsWrite?.textContent.trim());
+    document.body.click();
+    await sleep(200);
+
+    // Workspace outside the write allowlist: warning, then "Allow writes here".
+    await openControls();
+    const wsInput = await until('workspace input', () => $('.controls .wsed input'));
+    const wsButton = (t) => [...$('.controls .wsed').querySelectorAll('button')].find((b) => b.textContent.trim() === t);
+    fill(wsInput, outside);
+    await sleep(100);
+    click(wsButton('Set'));
+    const warn = await until('not-writable warning', () => $('.controls .wsed .warnbox'), 10000).catch(() => null);
+    view = await invoke('get_chat', { id: chatId });
+    const chkOut = await invoke('check_workspace', { path: outside });
+    await check('workspace outside the allowlist: set, flagged not writable', !!warn && /\/outside$/.test(view.chat.overrides?.workspace ?? '') && chkOut.exists && !chkOut.writable, JSON.stringify({ ws: view.chat.overrides?.workspace, chkOut }));
+    click(wsButton('Allow writes here'));
+    await until('warning gone', () => !$('.controls .wsed .warnbox') && $('.controls .wsed .status'), 10000).catch(() => {});
+    const allow = (await invoke('get_settings')).policy.write_allow;
+    const chkOut2 = await invoke('check_workspace', { path: outside });
+    await check('"Allow writes here" adds the folder to the write allowlist', allow.some((d) => /\/outside$/.test(d)) && chkOut2.writable, JSON.stringify({ allow, chkOut2 }));
+
+    // Workspace inside the allowlist.
+    fill(wsInput, allowed);
+    await sleep(100);
+    click(wsButton('Set'));
+    await until('workspace status for allowed/', () => /\/allowed$/.test($('.controls .wsed input')?.value ?? '') && $('.controls .wsed .status') && !$('.controls .wsed .warnbox'), 10000).catch(() => {});
+    view = await invoke('get_chat', { id: chatId });
+    const chkIn = await invoke('check_workspace', { path: allowed });
+    await check('workspace in the allowlist: canonical path, writable, no project file', /\/allowed$/.test(view.chat.overrides?.workspace ?? '') && chkIn.exists && chkIn.writable && chkIn.project_file == null && chkIn.path === view.chat.overrides.workspace, JSON.stringify({ ws: view.chat.overrides?.workspace, chkIn }));
+    await check('composer chip shows the workspace', $('.wschip .pill')?.textContent.trim() === 'allowed', $('.wschip .pill')?.textContent.trim());
+
+    // System-prompt preview: the mode section and the workspace.
+    const openPreview = async () => {
+      click('View system prompt');
+      return await until('prompt preview', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent === 'System prompt' && m.querySelector('.pv .sec')), 15000);
+    };
+    const closePreview = async (modal) => {
+      click([...modal.querySelectorAll('footer button')].find((b) => b.textContent.trim() === 'Close'));
+      await until('preview closed', () => !$$('.modal').some((m) => m.querySelector('h3')?.textContent === 'System prompt'), 3000);
+    };
+    let modal = await openPreview();
+    let pv = await invoke('preview_system_prompt', { chatId });
+    const modeSec = pv.sections.find((s) => codePrompt && s.text.includes(codePrompt));
+    await check('preview has the Code mode section', pv.mode === 'code' && !!modeSec && modal.textContent.includes(codePrompt) && modal.textContent.includes('Mode: Code'), JSON.stringify({ mode: pv.mode, sections: pv.sections.map((s) => s.name) }));
+    await check('preview has the workspace and the offered tools', pv.sections.some((s) => s.text.includes('allowed')) && pv.tools.includes('edit_file') && pv.tokens_est > 0, JSON.stringify({ tools: pv.tools, tokens: pv.tokens_est }));
+    await closePreview(modal);
+
+    // Pin a note; the preview then includes it.
+    await tab('Notes');
+    click('New note');
+    fill(await until('note editor', () => $('.editor .title')), 'Harbour');
+    fill($('.editor textarea'), "The user's home harbour is Port Saltmere.");
+    click('Save');
+    const row = await until('note in list', () => $$('.notes .itemwrap').find((w) => w.textContent.includes('Harbour')), 5000);
+    click(row.querySelector('.pin'));
+    await until('note pinned', async () => (await invoke('list_notes')).find((n) => n.title === 'Harbour')?.pinned, 5000).catch(() => {});
+    const pinnedRow = await until('pinned row', () => $$('.notes .itemwrap.pinned').find((w) => w.textContent.includes('Harbour')), 5000).catch(() => null);
+    await check('pin toggle pins the note', !!pinnedRow && (await invoke('list_notes')).find((n) => n.title === 'Harbour')?.pinned === true);
+
+    click(await until('chat in the sidebar', () => $$('.sidebar .itemwrap .item')[0]));
+    await until('chat open', () => $('.composer textarea') && !$('.conv.blank'), 10000);
+    await openControls();
+    modal = await openPreview();
+    pv = await invoke('preview_system_prompt', { chatId });
+    await check('preview includes the pinned note', pv.sections.some((s) => s.text.includes('Port Saltmere')) && modal.textContent.includes('Port Saltmere'), JSON.stringify(pv.sections.map((s) => [s.name, s.chars])));
+    await closePreview(modal);
   },
 
   async downloads(dataDir) {

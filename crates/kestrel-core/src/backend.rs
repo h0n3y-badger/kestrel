@@ -43,10 +43,34 @@ pub fn find_model(s: &AppSettings, id: &str) -> Result<LocalModel> {
     local_models(s).into_iter().find(|m| m.id == id).with_context(|| format!("model {id} not found"))
 }
 
-pub fn server_binary(s: &AppSettings) -> Result<PathBuf> {
-    llamacpp::find_server(&s.llama_server).context(
-        "no llama-server found. Set its path in Settings, or build one (see docs/llamacpp.md)",
-    )
+/// The runtime (llama-server install) and devices to use, from Settings.
+pub async fn selection(s: &AppSettings) -> Result<crate::runtime::Selection> {
+    crate::runtime::select(s).await
+}
+
+/// Context used on CPU when it's left on Auto: with no GPU, llama.cpp's fit
+/// would keep the model's full trained context (up to 1M tokens) in RAM.
+pub const CPU_AUTO_CTX: u64 = 16384;
+
+/// Apply the runtime/device choice to a load spec.
+pub fn with_selection(mut spec: LoadSpec, sel: &crate::runtime::Selection) -> LoadSpec {
+    spec.device = sel.device_arg.clone();
+    spec.workdir = sel.runtime.workdir.clone();
+    // GPU backends present but not chosen are hidden, so they don't even
+    // create a context (a CUDA context alone holds about 230 MB of VRAM).
+    spec.env.clear();
+    let used: Vec<&str> = sel.gpus.iter().map(|d| d.backend.as_str()).collect();
+    for (kind, vars) in [("cuda", &["CUDA_VISIBLE_DEVICES"][..]), ("rocm", &["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"][..])] {
+        if sel.runtime.devices.iter().any(|d| d.backend == kind) && !used.contains(&kind) {
+            spec.env.extend(vars.iter().map(|v| (v.to_string(), String::new())));
+        }
+    }
+    if sel.compute == "cpu" {
+        spec.n_gpu_layers = Some(0);
+        spec.n_cpu_moe = None;
+        spec.ctx = spec.ctx.or(Some(CPU_AUTO_CTX));
+    }
+    spec
 }
 
 /// The load spec for a model from its settings.
@@ -69,6 +93,10 @@ pub fn load_spec(s: &AppSettings, ms: &ModelSettings, m: &LocalModel) -> LoadSpe
         embedding: false,
         chat_template: missing_template_fallback(m),
         extra_args: ms.extra_args.as_deref().map(shell_words).unwrap_or_default(),
+        // Set by with_selection.
+        device: None,
+        workdir: None,
+        env: Vec::new(),
     }
 }
 
@@ -100,8 +128,9 @@ impl LlamaCpp {
     /// The running server for `id`, starting it with the model's settings.
     pub async fn server(&self, s: &AppSettings, id: &str, ms: &ModelSettings) -> Result<Arc<Server>> {
         let m = find_model(s, id)?;
-        let spec = load_spec(s, ms, &m);
-        self.mgr.ensure(&server_binary(s)?, id, &spec, s.max_loaded_models).await
+        let sel = selection(s).await?;
+        let spec = with_selection(load_spec(s, ms, &m), &sel);
+        self.mgr.ensure(&sel.runtime.server, id, &spec, s.max_loaded_models).await
     }
 
     pub async fn embed_server(&self, s: &AppSettings, id: &str) -> Result<Arc<Server>> {
@@ -117,7 +146,9 @@ impl LlamaCpp {
             fit_ctx_min: 512,
             ..Default::default()
         };
-        self.mgr.ensure(&server_binary(s)?, &format!("embed:{id}"), &spec, usize::MAX).await
+        let sel = selection(s).await?;
+        let spec = with_selection(spec, &sel);
+        self.mgr.ensure(&sel.runtime.server, &format!("embed:{id}"), &spec, usize::MAX).await
     }
 }
 
@@ -180,13 +211,30 @@ fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1e9)
 }
 
-pub async fn memory_plan(p: PlanInputs<'_>) -> Result<MemoryPlan> {
+pub async fn memory_plan(mut p: PlanInputs<'_>) -> Result<MemoryPlan> {
     let s = p.settings;
     let ms = p.model_settings;
-    let spec = load_spec(s, ms, p.model);
+    let sel = selection(s).await.ok();
+    if let Some(sel) = &sel {
+        if sel.compute == "cpu" {
+            // CPU only: plan as if there were no GPU.
+            (p.gpu_total, p.vram_free) = (0, 0);
+            p.gpu_name.clear();
+        } else if p.gpu_total == 0 && !sel.gpus.is_empty() {
+            // No live counters for this GPU (e.g. Intel): use what llama.cpp reported.
+            const MIB: u64 = 1 << 20;
+            p.gpu_total = sel.gpus.iter().map(|d| d.total_mib).sum::<u64>() * MIB;
+            p.vram_free = (sel.gpus.iter().map(|d| d.free_mib).sum::<u64>() * MIB).saturating_sub(s.vram_headroom_mib * MIB);
+            p.gpu_name = sel.gpus[0].description.clone();
+        }
+    }
+    let spec = match &sel {
+        Some(sel) => with_selection(load_spec(s, ms, p.model), sel),
+        None => load_spec(s, ms, p.model),
+    };
     let g = p.geometry;
     let kv_type = spec.kv_type.clone().unwrap_or_else(|| "f16".into());
-    let bin = server_binary(s).ok();
+    let bin = sel.as_ref().map(|x| x.runtime.server.clone());
     let mut plan = MemoryPlan {
         ctx_auto: ms.num_ctx.is_none(),
         ctx_train: g.ctx_train,
@@ -201,7 +249,7 @@ pub async fn memory_plan(p: PlanInputs<'_>) -> Result<MemoryPlan> {
         command_line: bin.as_deref().map(|b| spec.command_line(b)).unwrap_or_default(),
         ..Default::default()
     };
-    let fit_tool = bin.as_deref().and_then(llamacpp::find_fit_tool).filter(|_| p.use_fit_tool && p.gpu_total > 0);
+    let fit_tool = sel.as_ref().and_then(|x| x.runtime.fit_tool.clone()).filter(|_| p.use_fit_tool && p.gpu_total > 0);
     let mut done = false;
     if let Some(tool) = fit_tool {
         match llamacpp::fit_plan(&tool, &spec).await {
@@ -226,7 +274,7 @@ pub async fn memory_plan(p: PlanInputs<'_>) -> Result<MemoryPlan> {
     if !done {
         let corr = ms.vram_correction.unwrap_or(1.0);
         let budget = if p.gpu_total == 0 { 0 } else { p.vram_free.saturating_sub(crate::vram::RUNTIME_OVERHEAD) };
-        let f = crate::vram::simulate_fit(g, &kv_type, spec.ubatch.unwrap_or(512), ms.num_ctx, ms.num_gpu, ms.num_cpu_moe, s.fit_ctx_min, budget, corr);
+        let f = crate::vram::simulate_fit(g, &kv_type, spec.ubatch.unwrap_or(512), spec.ctx, spec.n_gpu_layers, spec.n_cpu_moe, s.fit_ctx_min, budget, corr);
         let e = &f.estimate;
         plan.source = "estimate".into();
         plan.ctx = f.ctx;

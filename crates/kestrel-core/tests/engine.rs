@@ -80,6 +80,10 @@ async fn mock_ollama(rounds: Vec<Round>) -> (String, Arc<Mutex<Vec<Value>>>) {
                     let _ = sock.write_all(format!("{hdr}{show}").as_bytes()).await;
                     return;
                 }
+                if path == "/api/ps" {
+                    let _ = sock.write_all(format!("{hdr}{}", json!({"models": []})).as_bytes()).await;
+                    return;
+                }
                 seen.lock().unwrap().push(body);
                 let round = rounds.lock().unwrap().next();
                 let _ = sock.write_all(hdr.as_bytes()).await;
@@ -147,6 +151,9 @@ fn setup(host: &str, tweak: impl FnOnce(&mut AppSettings, &std::path::Path)) -> 
     let home = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let mut s = AppSettings { backend: "ollama".into(), ollama_host: host.into(), ..Default::default() };
+    // The safeguard tests run on the bare model (every tool group on, no harness
+    // prompt); harness tests pick their mode per chat.
+    s.harness.default_mode = "plain".into();
     s.shell.cwd = home.path().display().to_string();
     tweak(&mut s, home.path());
     store.set_setting("app", &s).unwrap();
@@ -201,17 +208,25 @@ async fn repeated_identical_tool_call_is_refused_then_stopped() {
     let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let p = dir.path().display().to_string();
     let r = |path: &str| Round { chunks: vec![call("list_dir", json!({"path": path})), done()], delay: Duration::ZERO };
-    let (host, _) = mock_ollama(vec![r(&p), r(&p), r(&p), r(&p)]).await;
+    let (host, seen) = mock_ollama(vec![r(&p), r(&p), r(&p), r(&p), r(&p)]).await;
     let s = setup(&host, |_, _| {});
     let rec = Recorder::default();
     s.engine.run_turn(s.chat, Some("look around"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
     let results = rec.tool_results();
-    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results.len(), 3, "{results:?}");
     assert!(results[0].1, "first call runs");
-    assert!(!results[1].1 && results[1].3.contains("already made"), "second is refused: {:?}", results[1]);
-    assert!(matches!(rec.stop(), Some(StopReason::RepeatedToolCall { .. })));
+    assert!(results[1].1 && results[1].3.contains("result again"), "second gets the earlier result again: {:?}", results[1]);
+    assert!(!results[2].1 && results[2].3.contains("answer now"), "third ends the tool use: {:?}", results[2]);
+    // Not cut off: one last round without tools, in which the model must answer.
+    assert_eq!(rec.stop(), None);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4, "three tool rounds and the final one");
+    assert!(seen[3].get("tools").is_none());
     let audit = s.store.audit_entries(10, None).unwrap();
-    assert_eq!(audit.len(), 3, "every call is in the audit log, including the stopped one");
+    assert_eq!(audit.len(), 3, "every call is in the audit log, including the refused ones");
+    // The final round's stray call is not stored as an unanswered tool call.
+    let last = s.store.messages(s.chat).unwrap().into_iter().last().unwrap();
+    assert!(last.role == "tool" || last.tool_calls.is_none(), "{last:?}");
 }
 
 #[tokio::test]
@@ -220,11 +235,19 @@ async fn tool_call_cap() {
     let rounds: Vec<Round> = (0..6)
         .map(|i| Round { chunks: vec![call("list_dir", json!({"path": format!("{}/{i}", dir.path().display())})), done()], delay: Duration::ZERO })
         .collect();
-    let (host, _) = mock_ollama(rounds).await;
+    let (host, seen) = mock_ollama(rounds).await;
     let s = setup(&host, |a, _| a.budgets.tool_calls = 3);
     let rec = Recorder::default();
     s.engine.run_turn(s.chat, Some("x"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
-    assert_eq!(rec.stop(), Some(StopReason::ToolCallCap { limit: 3 }));
+    assert_eq!(rec.stop(), None, "the cap ends tool use, not the reply");
+    let r = rec.tool_results();
+    assert_eq!(r.len(), 4);
+    assert!(!r[3].1 && r[3].3.contains("used up its tool calls"), "{r:?}");
+    let notice = rec.0.lock().unwrap().iter().any(|e| matches!(e, TurnEvent::Notice { message } if message.contains("3 tool calls")));
+    assert!(notice);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5);
+    assert!(seen[4].get("tools").is_none(), "final round has no tools (Ollama)");
 }
 
 #[tokio::test]
@@ -333,4 +356,242 @@ async fn memory_lookup_is_shown_and_tool_results_flow_back() {
     let roles: Vec<&str> = second.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "tool"]);
     assert!(second[2]["content"].as_str().unwrap().contains("Garden watering"));
+}
+
+// ---------- harness ----------
+
+fn set_mode(s: &Setup, mode: &str) {
+    let mut c = s.store.chat(s.chat).unwrap().unwrap();
+    c.overrides = json!({"mode": mode});
+    s.store.update_chat(&c).unwrap();
+}
+
+fn system_of(req: &Value) -> String {
+    let m = &req["messages"][0];
+    if m["role"] == "system" { m["content"].as_str().unwrap().to_string() } else { String::new() }
+}
+
+fn tool_names(req: &Value) -> Vec<String> {
+    req["tools"].as_array().map(|t| t.iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn mode_sets_prompt_and_tools() {
+    let (host, seen) = mock_ollama(vec![Round { chunks: vec![say("hi"), done()], delay: Duration::ZERO }]).await;
+    let s = setup(&host, |_, _| {});
+    set_mode(&s, "research");
+    let pinned = s.store.create_note("About me", "I prefer metric units.", "user").unwrap();
+    s.store.set_note_pinned(pinned, true).unwrap();
+    s.store.create_note("Unpinned", "Not in the prompt.", "user").unwrap();
+    let mut c = s.store.chat(s.chat).unwrap().unwrap();
+    c.system_prompt = "Answer in German.".into();
+    s.store.update_chat(&c).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("what is new in rust?"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let req = seen.lock().unwrap()[0].clone();
+    let sys = system_of(&req);
+    assert!(sys.contains("Mode: research") && sys.contains("Today is"), "{sys}");
+    assert!(sys.contains("I prefer metric units.") && !sys.contains("Not in the prompt."));
+    assert!(sys.trim_end().ends_with("Answer in German."), "the user's prompt comes last");
+    let tools = tool_names(&req);
+    for t in ["web_search", "web_fetch", "search_memory", "update_plan", "calculate"] {
+        assert!(tools.contains(&t.to_string()), "{t} offered in research: {tools:?}");
+    }
+    for t in ["run_shell", "write_file", "edit_file", "read_file", "find_files"] {
+        assert!(!tools.contains(&t.to_string()), "{t} not offered in research");
+    }
+    // The preview shows the same prompt.
+    let p = s.engine.preview_prompt(s.chat).await.unwrap();
+    assert_eq!(p.text, sys);
+    assert_eq!(p.mode, "research");
+    assert!(p.tokens_est > 100 && p.tools.contains(&"web_search".to_string()));
+}
+
+#[tokio::test]
+async fn calls_refused_outside_the_mode() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let rounds = vec![
+        Round { chunks: vec![call("list_dir", json!({"path": dir.path().display().to_string()})), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO },
+    ];
+    let (host, _) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    set_mode(&s, "chat"); // no file tools in chat mode
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("ls"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let r = rec.tool_results();
+    assert!(!r[0].1 && r[0].3.contains("turned off"), "{r:?}");
+}
+
+#[tokio::test]
+async fn parallel_calls_plan_and_order() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    let p = dir.path().display().to_string();
+    let three = json!({"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "update_plan", "arguments": {"steps": [{"step": "look", "status": "in_progress"}, {"step": "answer", "status": "pending"}]}}},
+        {"function": {"name": "list_dir", "arguments": {"path": p}}},
+        {"function": {"name": "read_file", "arguments": {"path": format!("{p}/a.txt")}}}
+    ]}, "done": false});
+    let rounds = vec![Round { chunks: vec![three, done()], delay: Duration::ZERO }, Round { chunks: vec![say("done"), done()], delay: Duration::ZERO }];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let plan = rec.0.lock().unwrap().iter().find_map(|e| match e {
+        TurnEvent::Plan { steps } => Some(steps.clone()),
+        _ => None,
+    });
+    assert_eq!(plan.unwrap()[0], json!({"step": "look", "status": "in_progress"}));
+    // Results are stored in call order, whatever order they finished in.
+    let tools: Vec<String> = s.store.messages(s.chat).unwrap().iter().filter(|m| m.role == "tool").map(|m| m.tool_name.clone().unwrap()).collect();
+    assert_eq!(tools, ["update_plan", "list_dir", "read_file"]);
+    let second = &seen.lock().unwrap()[1]["messages"];
+    let roles: Vec<&str> = second.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "tool"]);
+    assert!(second[4]["content"].as_str().unwrap().contains("alpha"));
+}
+
+#[tokio::test]
+async fn reasoning_is_kept_within_a_reply_only() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let rounds = vec![
+        Round { chunks: vec![think("I should list the folder."), call("list_dir", json!({"path": dir.path().display().to_string()})), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("It is empty."), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("Bye."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("what's there?"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    s.engine.run_turn(s.chat, Some("thanks"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[1]["messages"][1]["thinking"], "I should list the folder.", "same reply: reasoning goes back");
+    assert!(seen[2]["messages"][1].get("thinking").is_none(), "next reply: old reasoning is dropped");
+}
+
+#[tokio::test]
+async fn tool_output_is_capped_and_old_results_elided() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for f in ["a", "b", "c"] {
+        let body: String = (0..1000).map(|i| format!("{f} line {i}\n")).collect();
+        std::fs::write(dir.path().join(f), body).unwrap();
+    }
+    let read = |f: &str| Round { chunks: vec![call("read_file", json!({"path": format!("{}/{f}", dir.path().display())})), done()], delay: Duration::ZERO };
+    let rounds = vec![read("a"), read("b"), read("c"), Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO }];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    s.store.set_model_settings("mock", &json!({"num_ctx": 8192})).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("read them"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let msgs = s.store.messages(s.chat).unwrap();
+    let tools: Vec<_> = msgs.iter().filter(|m| m.role == "tool").collect();
+    assert_eq!(tools.len(), 3);
+    // Each result was cut to a share (20%) of the 8192-token context.
+    for t in &tools {
+        assert!(t.meta["truncated"]["shown"].as_u64().unwrap() <= 5300, "{:?}", t.meta);
+        assert!(t.content.contains("offset_line"));
+    }
+    // By the last request the oldest results no longer fit and were dropped for good.
+    assert_eq!(tools[0].meta["elided"], json!(true));
+    let last = seen.lock().unwrap().last().unwrap().clone();
+    let contents: Vec<&str> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert!(contents[0].contains("tool output removed"));
+    assert!(contents[2].contains("c line 0"), "the newest result stays");
+    let ctx = rec.0.lock().unwrap().iter().filter_map(|e| match e {
+        TurnEvent::Context { used, limit, .. } => Some((*used, *limit)),
+        _ => None,
+    }).last().unwrap();
+    assert_eq!(ctx.1, 8192);
+    assert!(ctx.0 <= 8192 - 2048, "{ctx:?}");
+}
+
+#[tokio::test]
+async fn long_chat_is_compacted_and_summary_used() {
+    let rounds = vec![
+        Round { chunks: vec![say("- Goal: plan a trip to Lisbon.\n- Decided: train, not plane."), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("Book the 8:10 train."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    s.store.set_model_settings("mock", &json!({"num_ctx": 2048})).unwrap();
+    let long = |tag: &str| format!("{tag} {}", "words ".repeat(200));
+    for (role, tag) in [("user", "FIRST-QUESTION"), ("assistant", "first-answer"), ("user", "second-question"), ("assistant", "second-answer")] {
+        s.store.add_message(s.chat, role, &long(tag), None, None, None, &json!({})).unwrap();
+    }
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("which train?"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let c = s.store.compaction(s.chat).unwrap().expect("compacted");
+    assert!(c.summary.contains("Lisbon") && c.messages_covered == 2);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(system_of(&seen[0]).contains("You write a handoff summary"), "first request is the summary");
+    assert!(seen[0]["messages"][1]["content"].as_str().unwrap().contains("FIRST-QUESTION"));
+    let sys = system_of(&seen[1]);
+    assert!(sys.contains("train, not plane"), "{sys}");
+    let body = seen[1]["messages"].to_string();
+    assert!(!body.contains("FIRST-QUESTION") && body.contains("second-question"), "older messages replaced, last exchange kept");
+    // Editing a message the summary covers drops the summary.
+    let first = s.store.messages(s.chat).unwrap()[0].id;
+    s.store.truncate_chat_from(s.chat, first).unwrap();
+    assert!(s.store.compaction(s.chat).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn same_call_after_a_change_is_not_a_repeat() {
+    let base = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let b = base.path().canonicalize().unwrap();
+    let p = b.display().to_string();
+    let ls = || Round { chunks: vec![call("list_dir", json!({"path": p.clone()})), done()], delay: Duration::ZERO };
+    let write = Round { chunks: vec![call("write_file", json!({"path": format!("{p}/new.txt"), "content": "hi\n"})), done()], delay: Duration::ZERO };
+    let (host, _) = mock_ollama(vec![ls(), write, ls(), Round { chunks: vec![say("done"), done()], delay: Duration::ZERO }]).await;
+    let allowed = p.clone();
+    let s = setup(&host, move |a, _| a.policy.write_allow = vec![allowed]);
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let r = rec.tool_results();
+    assert_eq!(r.len(), 3);
+    assert!(r[1].1 && r[1].3.contains("+1 −0 lines"), "{:?}", r[1]);
+    assert!(r[2].1 && r[2].3.contains("new.txt"), "listing again after a write runs: {:?}", r[2]);
+}
+
+#[tokio::test]
+async fn call_written_in_thinking_is_run_and_a_silent_stop_is_nudged() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let p = dir.path().display().to_string();
+    let in_thinking = format!("I'll list it.\n<tool_call>\n{{\"name\": \"list_dir\", \"arguments\": {{\"path\": \"{p}\"}}}}\n</tool_call>");
+    let rounds = vec![
+        Round { chunks: vec![think(&in_thinking), done()], delay: Duration::ZERO },
+        Round { chunks: vec![think("Now I know enough."), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("It's empty."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("what's in there?"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let r = rec.tool_results();
+    assert_eq!(r.len(), 1);
+    assert!(r[0].0 == "list_dir" && r[0].1, "{r:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let last = seen[2]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(last["role"] == "user" && last["content"].as_str().unwrap().contains("ended without an answer"), "{last}");
+    // The nudge is not stored; the answer is.
+    let msgs = s.store.messages(s.chat).unwrap();
+    assert!(!msgs.iter().any(|m| m.content.contains("ended without an answer")));
+    assert_eq!(msgs.last().unwrap().content, "It's empty.");
+}
+
+#[tokio::test]
+async fn an_approved_command_repeated_is_still_a_repeat() {
+    let sh = || Round { chunks: vec![call("run_shell", json!({"command": "echo hi"})), done()], delay: Duration::ZERO };
+    let (host, _) = mock_ollama(vec![sh(), sh(), sh(), Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO }]).await;
+    let s = setup(&host, |_, _| {});
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let r = rec.tool_results();
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert!(r[0].1 && r[0].3.contains("hi"));
+    assert!(!r[1].1 && r[1].3.contains("already made"), "{:?}", r[1]);
+    assert!(!r[2].1 && r[2].3.contains("keep repeating"), "{:?}", r[2]);
 }

@@ -3,11 +3,12 @@
 use kestrel_core::backend::{self, MemoryPlan, PlanInputs};
 use kestrel_core::disk::{self, DiskUsage};
 use kestrel_core::downloads::{Download, Downloads, Source};
-use kestrel_core::engine::{ApprovalRequest, Approver, Engine, EventSink, TurnEvent};
+use kestrel_core::engine::{ApprovalRequest, Approver, ContextInfo, Engine, EventSink, PromptPreview, TurnEvent};
+use kestrel_core::harness::{self, ModeConfig, ModeView, WorkspaceCheck};
 use kestrel_core::library::LocalModel;
 use kestrel_core::ollama::{ModelDetails, ModelEntry, Ollama, RunningModel};
 use kestrel_core::settings::{AppSettings, ModelSettings, Resolved, SAMPLING_KEYS};
-use kestrel_core::store::{AuditEntry, Chat, Note, Preset, Store, StoredMessage};
+use kestrel_core::store::{AuditEntry, Chat, Compaction, Note, Preset, Store, StoredMessage};
 use kestrel_core::sysmon::{self, Snapshot, SysMon};
 use kestrel_core::vram::{self, Estimate, EstimateInput, Geometry};
 use kestrel_core::{gguf, hub, llamacpp};
@@ -39,6 +40,10 @@ struct AppState {
     geometry: Mutex<HashMap<String, Geometry>>,
     /// Parsed GGUF headers by path (re-read when the file changes).
     headers: Mutex<HashMap<PathBuf, (SystemTime, Arc<Header>)>>,
+    /// Runtime installs in progress, by variant.
+    installs: Mutex<HashMap<String, CancellationToken>>,
+    /// Last progress event of each install in progress (for a page opened mid-install).
+    install_progress: Mutex<HashMap<String, InstallEvent>>,
 }
 
 /// What Kestrel needs from a GGUF header.
@@ -847,6 +852,12 @@ struct BackendStatus {
     version: String,
     fit_tool: Option<String>,
     gpu_libs: Option<String>,
+    /// Resolved compute backend (cuda, vulkan, ..., cpu) and the devices used.
+    compute: String,
+    devices: Vec<kestrel_core::runtime::Device>,
+    runtime_label: Option<String>,
+    /// Why no runtime could be chosen.
+    runtime_error: Option<String>,
     models_dir: String,
     ollama_store: Option<String>,
     ollama: Option<String>,
@@ -855,21 +866,146 @@ struct BackendStatus {
 #[tauri::command]
 async fn backend_status(st: State<'_, AppState>) -> CmdResult<BackendStatus> {
     let s = st.settings();
-    let server = llamacpp::find_server(&s.llama_server);
-    let version = match &server {
-        Some(b) => llamacpp::server_version(b).await.unwrap_or_default(),
-        None => String::new(),
-    };
+    let sel = kestrel_core::runtime::select(&s).await;
+    let rt = sel.as_ref().ok().map(|x| &x.runtime);
     Ok(BackendStatus {
         backend: s.backend.clone(),
-        fit_tool: server.as_deref().and_then(llamacpp::find_fit_tool).map(|p| p.display().to_string()),
-        gpu_libs: server.as_deref().and_then(llamacpp::backend_dir).map(|p| p.display().to_string()),
-        server: server.map(|p| p.display().to_string()),
-        version,
+        fit_tool: rt.and_then(|r| r.fit_tool.as_ref()).map(|p| p.display().to_string()),
+        gpu_libs: rt.and_then(|r| r.workdir.clone().or_else(|| llamacpp::backend_dir(&r.server))).map(|p| p.display().to_string()),
+        server: rt.map(|r| r.server.display().to_string()),
+        version: rt.map(|r| r.version.clone()).unwrap_or_default(),
+        compute: sel.as_ref().map(|x| x.compute.clone()).unwrap_or_default(),
+        devices: sel.as_ref().map(|x| x.gpus.clone()).unwrap_or_default(),
+        runtime_label: rt.map(|r| r.label.clone()),
+        runtime_error: sel.as_ref().err().map(|e| format!("{e:#}")),
         models_dir: backend::models_dir(&s).display().to_string(),
         ollama_store: if s.use_ollama_store { kestrel_core::library::default_ollama_store().map(|p| p.display().to_string()) } else { None },
         ollama: st.ollama().version().await.ok(),
     })
+}
+
+// ---------- runtimes ----------
+
+#[derive(Serialize)]
+struct RuntimesView {
+    runtimes: Vec<kestrel_core::runtime::Runtime>,
+    /// What loads use now (None with `error` when nothing fits the settings).
+    selection: Option<kestrel_core::runtime::Selection>,
+    error: Option<String>,
+    /// What Auto would pick (same compute setting, no pinned runtime).
+    auto: Option<kestrel_core::runtime::Selection>,
+    hardware: kestrel_core::runtime::Hardware,
+}
+
+/// Every llama.cpp runtime found, probed (`refresh` re-probes), and the current choice.
+#[tauri::command]
+async fn list_runtimes(st: State<'_, AppState>, refresh: bool) -> CmdResult<RuntimesView> {
+    use kestrel_core::runtime;
+    let s = st.settings();
+    let all = runtime::list(&s, refresh).await;
+    let sel = runtime::choose(&s, &all);
+    let auto = runtime::choose(&AppSettings { runtime: String::new(), ..s.clone() }, &all).ok();
+    Ok(RuntimesView {
+        auto,
+        error: sel.as_ref().err().map(|e| format!("{e:#}")),
+        selection: sel.ok(),
+        runtimes: all,
+        hardware: runtime::hardware(),
+    })
+}
+
+/// Official llama.cpp builds that can be installed (asks GitHub).
+#[tauri::command]
+async fn runtime_offers() -> CmdResult<Vec<kestrel_core::runtime::Offer>> {
+    kestrel_core::runtime::offers(&kestrel_core::fetch::client()).await.map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize, Clone)]
+struct InstallEvent {
+    variant: String,
+    /// "running" | "done" | "error" | "cancelled"
+    state: String,
+    done: u64,
+    total: u64,
+    error: Option<String>,
+}
+
+/// Download and install an official build; progress arrives as `runtime-install` events.
+#[tauri::command]
+async fn install_runtime(app: AppHandle, st: State<'_, AppState>, variant: String) -> CmdResult<()> {
+    use kestrel_core::runtime;
+    let http = kestrel_core::fetch::client();
+    let offer = runtime::offers(&http).await.map_err(|e| format!("{e:#}"))?.into_iter().find(|o| o.variant == variant).ok_or("that build isn't offered")?;
+    let cancel = CancellationToken::new();
+    {
+        let mut g = st.installs.lock().unwrap();
+        if g.contains_key(&variant) {
+            return Err("already installing".into());
+        }
+        g.insert(variant.clone(), cancel.clone());
+    }
+    let emit = {
+        let app = app.clone();
+        let variant = variant.clone();
+        move |state: &str, done: u64, total: u64, error: Option<String>| {
+            let ev = InstallEvent { variant: variant.clone(), state: state.into(), done, total, error };
+            {
+                let st = app.state::<AppState>();
+                let mut p = st.install_progress.lock().unwrap();
+                if ev.state == "running" { p.insert(variant.clone(), ev.clone()); } else { p.remove(&variant); }
+            }
+            let _ = app.emit("runtime-install", ev);
+        }
+    };
+    tauri::async_runtime::spawn(async move {
+        let last = Arc::new(Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+        let e2 = emit.clone();
+        let res = runtime::install(&http, &offer, &cancel, move |d, t| {
+            let mut l = last.lock().unwrap();
+            if l.elapsed().as_millis() >= 150 || d == t {
+                *l = std::time::Instant::now();
+                e2("running", d, t, None);
+            }
+        })
+        .await;
+        match res {
+            Ok(_) => emit("done", offer.size, offer.size, None),
+            Err(_) if cancel.is_cancelled() => emit("cancelled", 0, offer.size, None),
+            Err(e) => emit("error", 0, offer.size, Some(format!("{e:#}"))),
+        }
+        app.state::<AppState>().installs.lock().unwrap().remove(&offer.variant);
+    });
+    Ok(())
+}
+
+/// Installs in progress, with their last progress.
+#[tauri::command]
+fn runtime_installs(st: State<AppState>) -> Vec<InstallEvent> {
+    st.install_progress.lock().unwrap().values().cloned().collect()
+}
+
+#[tauri::command]
+fn cancel_runtime_install(st: State<AppState>, variant: String) {
+    if let Some(c) = st.installs.lock().unwrap().get(&variant) {
+        c.cancel();
+    }
+}
+
+/// Remove a Kestrel-installed runtime; returns the bytes freed. Unloads models
+/// running on it first.
+#[tauri::command]
+async fn remove_runtime(st: State<'_, AppState>, id: String) -> CmdResult<u64> {
+    let path = PathBuf::from(&id);
+    for name in st.engine.llama.mgr.loaded_on(&path) {
+        st.engine.llama.mgr.unload(&name).await;
+    }
+    let freed = kestrel_core::runtime::remove(&path).map_err(|e| format!("{e:#}"))?;
+    let mut s = st.settings();
+    if s.runtime == id {
+        s.runtime.clear();
+        st.store.set_setting("app", &s).map_err(err)?;
+    }
+    Ok(freed)
 }
 
 // ---------- presets ----------
@@ -908,6 +1044,10 @@ struct ChatView {
     resolved: Vec<Resolved>,
     model_settings: ModelSettings,
     running: bool,
+    /// The chat's mode as it applies now (its own, or the default).
+    mode: String,
+    /// Older messages the model sees only as this summary.
+    compaction: Option<Compaction>,
 }
 
 #[tauri::command]
@@ -919,8 +1059,57 @@ fn get_chat(st: State<AppState>, id: i64) -> CmdResult<ChatView> {
         resolved: eff.resolved,
         model_settings: eff.model_settings,
         running: st.running.lock().unwrap().contains_key(&id),
+        mode: st.engine.chat_mode_id(id).map_err(err)?,
+        compaction: st.store.compaction(id).map_err(err)?,
         chat,
     })
+}
+
+// ---------- harness ----------
+
+#[tauri::command]
+fn harness_modes(st: State<AppState>) -> CmdResult<Vec<ModeView>> {
+    Ok(harness::modes(&st.engine.app_settings().map_err(err)?.harness))
+}
+
+#[tauri::command]
+fn builtin_modes() -> Vec<ModeConfig> {
+    harness::builtin_modes()
+}
+
+#[tauri::command]
+fn default_base_prompt() -> String {
+    harness::prompts::BASE.to_string()
+}
+
+#[tauri::command]
+async fn preview_system_prompt(st: State<'_, AppState>, chat_id: i64) -> CmdResult<PromptPreview> {
+    st.engine.preview_prompt(chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn chat_context(st: State<'_, AppState>, chat_id: i64) -> CmdResult<ContextInfo> {
+    st.engine.context_info(chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn compact_chat(st: State<'_, AppState>, chat_id: i64) -> CmdResult<Compaction> {
+    if st.running.lock().unwrap().contains_key(&chat_id) {
+        return Err("stop the running reply first".into());
+    }
+    st.engine.compact_chat(chat_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn clear_compaction(st: State<AppState>, chat_id: i64) -> CmdResult<()> {
+    st.store.clear_compaction(chat_id).map_err(err)
+}
+
+#[tauri::command]
+fn check_workspace(st: State<AppState>, path: String) -> CmdResult<WorkspaceCheck> {
+    let s = st.engine.app_settings().map_err(err)?;
+    let policy = kestrel_core::tools::policy::Policy::new(&s.policy).map_err(err)?;
+    Ok(harness::check_workspace(&policy, &path))
 }
 
 #[tauri::command]
@@ -1005,11 +1194,6 @@ fn resolve_approval(st: State<AppState>, id: String, approved: bool) {
     }
 }
 
-#[tauri::command]
-async fn preload_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
-    st.engine.preload(&name).await.map_err(err)
-}
-
 // ---------- notes, audit ----------
 
 #[tauri::command]
@@ -1023,6 +1207,11 @@ fn save_note(st: State<AppState>, id: Option<i64>, title: String, body: String) 
         Some(id) => st.store.update_note(id, &title, &body).map(|_| id).map_err(err),
         None => st.store.create_note(&title, &body, "user").map_err(err),
     }
+}
+
+#[tauri::command]
+fn pin_note(st: State<AppState>, id: i64, pinned: bool) -> CmdResult<()> {
+    st.store.set_note_pinned(id, pinned).map_err(err)
 }
 
 #[tauri::command]
@@ -1055,6 +1244,58 @@ async fn search_hf(query: String) -> CmdResult<Vec<hub::HfRepo>> {
 #[tauri::command]
 async fn hf_quants(repo: String) -> CmdResult<hub::HfQuants> {
     hub::hf_quants(&repo).await.map_err(err)
+}
+
+#[tauri::command]
+fn hf_token_status() -> kestrel_core::hf_auth::Status {
+    kestrel_core::hf_auth::status()
+}
+
+/// Run a token operation (Argon2 takes ~0.35 s) off the async runtime, then zero the passphrase.
+async fn hf_blocking(passphrase: Option<String>, f: impl FnOnce(Option<&str>) -> anyhow::Result<()> + Send + 'static) -> CmdResult<()> {
+    tokio::task::spawn_blocking(move || {
+        let r = f(passphrase.as_deref());
+        if let Some(p) = passphrase {
+            kestrel_core::hf_auth::wipe(p);
+        }
+        r
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Check the token with Hugging Face, then save it (encrypted when a passphrase
+/// is given). Returns the account name.
+#[tauri::command]
+async fn set_hf_token(token: String, passphrase: Option<String>) -> CmdResult<String> {
+    use kestrel_core::hf_auth;
+    let t = hf_auth::validate(&token).map_err(err)?;
+    hf_auth::wipe(token);
+    let user = hf_auth::whoami(&kestrel_core::fetch::client(), &t).await.map_err(err)?;
+    hf_blocking(passphrase, move |p| hf_auth::save(&t, p)).await?;
+    Ok(user)
+}
+
+#[tauri::command]
+async fn unlock_hf_token(passphrase: String) -> CmdResult<()> {
+    hf_blocking(Some(passphrase), |p| kestrel_core::hf_auth::unlock(p.unwrap_or_default())).await
+}
+
+#[tauri::command]
+fn lock_hf_token() {
+    kestrel_core::hf_auth::lock()
+}
+
+/// Add, change or (with None) remove the saved token's passphrase.
+#[tauri::command]
+async fn set_hf_passphrase(passphrase: Option<String>) -> CmdResult<()> {
+    hf_blocking(passphrase, kestrel_core::hf_auth::set_passphrase).await
+}
+
+#[tauri::command]
+fn clear_hf_token() -> CmdResult<()> {
+    kestrel_core::hf_auth::clear().map_err(err)
 }
 
 // async: Downloads::start spawns onto the Tokio runtime, which sync commands
@@ -1203,6 +1444,7 @@ fn main() {
         (Some(_), Ok(dir)) => std::path::PathBuf::from(dir),
         _ => dirs::data_dir().expect("no data dir").join("kestrel"),
     };
+    kestrel_core::hf_auth::set_data_dir(&data);
     let store = Arc::new(Store::open(&data.join("kestrel.db")).expect("opening database"));
     tauri::Builder::default()
         .setup(move |app| {
@@ -1225,6 +1467,8 @@ fn main() {
                 running: Default::default(),
                 geometry: Default::default(),
                 headers: Default::default(),
+                installs: Default::default(),
+                install_progress: Default::default(),
             });
             // Unload llama.cpp models idle longer than "keep loaded", and notice
             // servers that died.
@@ -1245,13 +1489,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, default_denylist,
             list_models, model_info, save_model_settings, memory_plan, load_model, unload_model,
-            running_models, delete_preview, delete_model, preload_model, import_gguf, server_log,
+            running_models, delete_preview, delete_model, import_gguf, server_log,
             answer_now, backend_status,
             list_presets, save_preset, delete_preset,
             list_chats, create_chat, get_chat, update_chat, delete_chat, delete_chats,
             send_message, rewind_and_send, stop_reply, resolve_approval,
-            list_notes, save_note, delete_note, list_audit,
-            search_library, library_tags, search_hf, hf_quants,
+            list_notes, save_note, pin_note, delete_note, list_audit,
+            harness_modes, builtin_modes, default_base_prompt, preview_system_prompt, chat_context,
+            compact_chat, clear_compaction, check_workspace,
+            search_library, library_tags, search_hf, hf_quants, hf_token_status, set_hf_token, unlock_hf_token, lock_hf_token, set_hf_passphrase, clear_hf_token,
+            list_runtimes, runtime_offers, install_runtime, cancel_runtime_install, runtime_installs, remove_runtime,
             start_download, pause_download, forget_download, list_downloads,
             web_status, web_unbench, web_test_proxy, web_mcp_binary, mcp_status, mcp_test, mcp_reconnect,
             system_snapshot, ollama_status, autotest_scenario, autotest_report, autotest_finish,

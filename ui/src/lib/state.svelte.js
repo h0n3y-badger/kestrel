@@ -20,6 +20,8 @@ export const app = $state({
   controls: pref('kestrel.controls', '0') === '1',
   // {id, title} after the sidebar renames a chat, so an open chat view keeps the new title.
   chatTitleChanged: null,
+  // Harness modes as the backend resolves them (ModeView[]: built-ins first).
+  modes: [],
 });
 
 function pref(key, dflt) {
@@ -52,6 +54,17 @@ export async function refreshModels() {
 export async function refreshSettings() {
   app.settings = await api.settings();
   app.backend = await api.backendStatus().catch(() => null);
+  // Modes come from the settings (edits, custom modes), so they follow every save.
+  app.modes = await api.harnessModes().catch(() => []);
+}
+
+/** Change a few settings outside the Settings view (e.g. "Allow writes here"):
+ *  re-reads the saved settings first so nothing unsaved elsewhere is written. */
+export async function patchSettings(fn) {
+  const s = await api.settings();
+  fn(s);
+  await api.saveSettings(s);
+  await refreshSettings();
 }
 
 export function toast(msg) {

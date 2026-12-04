@@ -90,6 +90,13 @@ fn user_task_count() -> u64 {
 
 /// Build the bwrap argument list (exposed for tests and for showing the user).
 pub fn bwrap_args(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig) -> Vec<String> {
+    bwrap_args_in(cmd, cwd, policy, cfg, None)
+}
+
+/// [`bwrap_args`] with `writable` (already checked, see [`run_in`]) bound
+/// read-write. The bind comes after the read-only `/` and the private tmpfs
+/// mounts but before the denylist masks, so secrets inside it stay masked.
+pub fn bwrap_args_in(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig, writable: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--ro-bind", "/", "/",
         "--dev", "/dev",
@@ -110,6 +117,28 @@ pub fn bwrap_args(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig) -> 
     .map(String::from)
     .collect();
     a.extend(["--setenv".into(), "HOME".into(), policy.home().display().to_string()]);
+    if let Some(w) = writable {
+        let ws = w.display().to_string();
+        a.extend(["--bind".into(), ws.clone(), ws]);
+        // A denylisted path that doesn't exist yet can't be masked, and inside
+        // the writable directory it could be created: its nearest existing
+        // parent (run_in checked it is below the writable directory) goes back
+        // to read-only. Before the masks, which would otherwise be covered.
+        for p in missing_denied_under(w, policy) {
+            if let Some(parent) = existing_ancestor(&p) {
+                let parent = parent.display().to_string();
+                a.extend(["--ro-bind".into(), parent.clone(), parent]);
+            }
+        }
+        // The repository stays read-only: hooks and config (core.hooksPath,
+        // core.fsmonitor) written here would run outside the sandbox the next
+        // time the user runs git in this folder.
+        let git = w.join(".git");
+        if std::fs::symlink_metadata(&git).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let g = git.display().to_string();
+            a.extend(["--ro-bind".into(), g.clone(), g]);
+        }
+    }
     for p in policy.deny_literals() {
         match std::fs::symlink_metadata(p) {
             Ok(md) if md.is_dir() => a.extend(["--tmpfs".into(), p.display().to_string()]),
@@ -117,12 +146,70 @@ pub fn bwrap_args(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig) -> 
             Err(_) => {}
         }
     }
-    // Glob-denied files (.env, keys) under the working directory, bounded scan.
-    for f in denied_files_under(cwd, policy, 20_000) {
+    // Glob-denied files (.env, keys) under the working directory and the
+    // writable directory, bounded scans.
+    let mut masked = denied_files_under(cwd, policy, 20_000);
+    if let Some(w) = writable
+        && !w.starts_with(cwd)
+    {
+        masked.extend(denied_files_under(w, policy, 20_000));
+    }
+    masked.sort();
+    masked.dedup();
+    for f in masked {
         a.extend(["--ro-bind".into(), "/dev/null".into(), f.display().to_string()]);
     }
     a.extend(["--chdir".into(), cwd.display().to_string(), "--".into(), "/bin/sh".into(), "-c".into(), cmd.into()]);
     a
+}
+
+/// Literal denylist entries inside `dir` (canonical) that don't exist (yet),
+/// resolved through their existing parents.
+fn missing_denied_under(dir: &Path, policy: &Policy) -> Vec<PathBuf> {
+    policy
+        .deny_literals()
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_err())
+        .filter_map(|p| crate::tools::policy::resolve(p).ok())
+        .filter(|p| p.starts_with(dir))
+        .collect()
+}
+
+fn existing_ancestor(p: &Path) -> Option<&Path> {
+    p.ancestors().skip(1).find(|a| std::fs::symlink_metadata(a).is_ok())
+}
+
+/// The working directory: `~` expanded, canonical, not denylisted.
+fn checked_cwd(policy: &Policy, cwd: &Path) -> Result<PathBuf> {
+    let cwd = crate::tools::policy::expand_home(&cwd.to_string_lossy(), policy.home());
+    let cwd = cwd.canonicalize().with_context(|| format!("shell cwd {}", cwd.display()))?;
+    if policy.is_hidden(&cwd) {
+        bail!("shell working directory {} is denylisted", cwd.display());
+    }
+    Ok(cwd)
+}
+
+/// A directory the shell may write in: inside the write allowlist, not
+/// denylisted, and not a parent of a denylisted path that doesn't exist yet
+/// (that path could then be created; it can't be masked without creating it).
+fn checked_writable(policy: &Policy, dir: &Path, cwd: &Path) -> Result<PathBuf> {
+    let w = policy
+        .check_write_dir(&dir.to_string_lossy(), cwd)
+        .map_err(|e| anyhow::anyhow!("shell write access refused: {e}"))?;
+    if policy.is_hidden(&w) {
+        bail!("shell write access refused: {} is denylisted", w.display());
+    }
+    for p in missing_denied_under(&w, policy) {
+        if existing_ancestor(&p).is_none_or(|a| !a.starts_with(&w) || a == w) {
+            bail!(
+                "shell write access refused: {} contains the denylisted path {}, which doesn't exist yet and could be created; \
+                 use a narrower directory",
+                w.display(),
+                p.display()
+            );
+        }
+    }
+    Ok(w)
 }
 
 fn denied_files_under(root: &Path, policy: &Policy, max_entries: usize) -> Vec<PathBuf> {
@@ -145,20 +232,31 @@ fn denied_files_under(root: &Path, policy: &Policy, max_entries: usize) -> Vec<P
     out
 }
 
+/// Like [`run`], in `cwd` instead of the configured directory, and with
+/// `writable` (a directory inside the write allowlist) bound read-write.
+/// Denylisted files inside it stay masked (unreadable and unwritable).
+pub async fn run_in(cmd: &str, policy: &Policy, cfg: &ShellConfig, cwd: &Path, writable: Option<&Path>) -> Result<ShellOutput> {
+    check_command(cmd)?;
+    let cwd = checked_cwd(policy, cwd)?;
+    let writable = writable.map(|w| checked_writable(policy, w, &cwd)).transpose()?;
+    let args = bwrap_args_in(cmd, &cwd, policy, cfg, writable.as_deref());
+    spawn(&args, cfg).await
+}
+
 pub async fn run(cmd: &str, policy: &Policy, cfg: &ShellConfig) -> Result<ShellOutput> {
     check_command(cmd)?;
-    let cwd = crate::tools::policy::expand_home(&cfg.cwd, policy.home());
-    let cwd = cwd.canonicalize().with_context(|| format!("shell cwd {}", cwd.display()))?;
-    if policy.is_hidden(&cwd) {
-        bail!("shell working directory {} is denylisted", cwd.display());
-    }
+    let cwd = checked_cwd(policy, Path::new(&cfg.cwd))?;
     let args = bwrap_args(cmd, &cwd, policy, cfg);
+    spawn(&args, cfg).await
+}
+
+async fn spawn(args: &[String], cfg: &ShellConfig) -> Result<ShellOutput> {
     let nproc = user_task_count() + cfg.max_extra_processes;
     let mem = cfg.max_memory_mb * 1024 * 1024;
     let cpu = cfg.timeout_secs + 5;
 
     let mut c = tokio::process::Command::new("bwrap");
-    c.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     unsafe {
         c.pre_exec(move || {
             let set = |res, v: u64| {
@@ -285,6 +383,116 @@ mod tests {
         assert!(!out.stdout.contains("SECRET"), "{out:?}");
         assert!(out.stdout.contains("tmp"), "{out:?}");
         assert!(!home.join("newfile").exists());
+    }
+
+    fn rw_policy(home: &Path, deny: Option<&[&str]>, allow: &str) -> Policy {
+        let mut cfg = PolicyConfig { write_allow: vec![allow.into()], ..Default::default() };
+        if let Some(d) = deny {
+            cfg.read_deny = d.iter().map(|s| s.to_string()).collect();
+        }
+        Policy::with_home(&cfg, home.to_path_buf()).unwrap()
+    }
+
+    #[test]
+    fn writable_bind_comes_before_masks() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("work");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(ws.join(".env"), "TOKEN=SECRET").unwrap();
+        let p = rw_policy(&home, None, "~/work");
+        let cfg = ShellConfig::default();
+        // cwd outside the writable dir: the writable dir is scanned for denied files too.
+        let a = bwrap_args_in("true", &home.join("elsewhere"), &p, &cfg, Some(&ws));
+        let pos = |seq: &[&str]| a.windows(seq.len()).position(|w| w.iter().zip(seq).all(|(x, y)| x == y));
+        let wsd = ws.display().to_string();
+        let root = pos(&["--ro-bind", "/", "/"]).unwrap();
+        let tmp = pos(&["--tmpfs", "/tmp"]).unwrap();
+        let bind = pos(&["--bind", &wsd, &wsd]).unwrap();
+        let env = pos(&["--ro-bind", "/dev/null", &ws.join(".env").display().to_string()]).unwrap();
+        let ssh = pos(&["--tmpfs", &home.join(".ssh").display().to_string()]).unwrap();
+        assert!(root < tmp && tmp < bind && bind < env && bind < ssh, "{a:?}");
+        assert!(a.contains(&"--unshare-all".to_string()) && !a.contains(&"--share-net".to_string()));
+        assert!(!bwrap_args("true", &home, &p, &cfg).contains(&"--bind".to_string()));
+    }
+
+    #[tokio::test]
+    async fn writable_dir_is_writable_and_secrets_stay_masked() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("work");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join(".env"), "TOKEN=SECRET").unwrap();
+        std::fs::write(ws.join("sub/id_ed25519"), "SECRET").unwrap();
+        let p = rw_policy(&home, None, "~/work");
+        let cfg = ShellConfig::default();
+        let out = run_in(
+            "echo made > made.txt && echo MADE; mkdir -p new/dir && echo ok > new/dir/f && echo NESTED; \
+             cat .env sub/id_ed25519 2>/dev/null; echo x > .env 2>/dev/null; rm -f .env 2>/dev/null; \
+             echo x > ../outside.txt 2>/dev/null && echo ESCAPED || echo BLOCKED",
+            &p,
+            &cfg,
+            &ws,
+            Some(&ws),
+        )
+        .await
+        .unwrap();
+        assert!(out.stdout.contains("MADE") && out.stdout.contains("NESTED"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "made\n");
+        assert_eq!(std::fs::read_to_string(ws.join("new/dir/f")).unwrap(), "ok\n");
+        assert!(!out.stdout.contains("SECRET"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "TOKEN=SECRET");
+        assert!(out.stdout.contains("BLOCKED") && !home.join("outside.txt").exists(), "{out:?}");
+
+        // The repository's .git stays read-only (hooks would run outside the sandbox).
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        let out = run_in(
+            "echo evil > .git/hooks/pre-commit 2>/dev/null && echo HOOKED || echo GIT-RO; echo x > src.rs && echo SRC",
+            &p,
+            &cfg,
+            &ws,
+            Some(&ws),
+        )
+        .await
+        .unwrap();
+        assert!(out.stdout.contains("GIT-RO") && out.stdout.contains("SRC") && !ws.join(".git/hooks/pre-commit").exists(), "{out:?}");
+
+        // Without writable it is read-only, as before.
+        let out = run_in("touch x 2>/dev/null && echo WROTE || echo RO", &p, &cfg, &ws, None).await.unwrap();
+        assert!(out.stdout.contains("RO") && !ws.join("x").exists(), "{out:?}");
+
+        // Refused before anything runs: outside the allowlist, a denylisted dir,
+        // a dir where a missing denylisted path could be created.
+        let e = run_in("true", &p, &cfg, &ws, Some(&home)).await.unwrap_err().to_string();
+        assert!(e.starts_with("shell write access refused") && e.contains("outside the write allowlist"), "{e}");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let all = rw_policy(&home, None, "~");
+        let e = run_in("true", &all, &cfg, &ws, Some(&home.join(".ssh"))).await.unwrap_err().to_string();
+        assert!(e.contains("denylist"), "{e}");
+        let e = run_in("true", &all, &cfg, &ws, Some(&home)).await.unwrap_err().to_string();
+        assert!(e.contains("doesn't exist yet"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn missing_denied_path_inside_writable_cannot_be_created() {
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("work");
+        std::fs::create_dir_all(ws.join("proj")).unwrap();
+        let p = rw_policy(&home, Some(&["~/work/proj/secrets", "**/.env"]), "~/work");
+        let out = run_in(
+            "echo a > top.txt && echo TOP; mkdir proj/secrets 2>/dev/null && echo CREATED || echo REFUSED",
+            &p,
+            &ShellConfig::default(),
+            &ws,
+            Some(&ws),
+        )
+        .await
+        .unwrap();
+        assert!(out.stdout.contains("TOP") && out.stdout.contains("REFUSED"), "{out:?}");
+        assert!(ws.join("top.txt").exists() && !ws.join("proj/secrets").exists());
     }
 
     #[tokio::test]

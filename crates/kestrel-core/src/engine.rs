@@ -1,20 +1,23 @@
-//! Runs one assistant reply: streaming, safeguards, tool calls with approvals,
-//! audit logging and persistence.
+//! Runs one assistant reply: the harness (mode, assembled system prompt,
+//! context fitting), streaming, safeguards, tool calls with approvals, audit
+//! logging and persistence.
 
 use crate::backend::{self, Chat, Embedder, LlamaCpp};
-use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, ToolCallVerdict};
+use crate::context::{self, Item, Ratios};
+use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, ToolCallVerdict, canonical_json};
+use crate::harness::{self, ModeConfig, Section, Workspace, prompts};
 use crate::llamacpp::Manager;
 use crate::ollama::{ChatRequest, Message, Ollama, ShowResponse, ToolCall};
 use crate::sandbox;
 use crate::settings::{AppSettings, ChatTools, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling, tool_allowed};
-use crate::store::Store;
+use crate::store::{Chat as StoredChat, Compaction, Store, StoredMessage};
 use crate::tools::{self, Gate, arg_bool, arg_i64, arg_str, policy::Policy};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +34,10 @@ pub enum TurnEvent {
     MemoryLookup { call_id: String, kind: String, query: String, method: String, hits: Value },
     /// Search engines hit a captcha / bot check or rate limit and are benched.
     WebBlocked { engines: Vec<String>, message: String },
+    /// The model's checklist (update_plan), whole list each time.
+    Plan { steps: Value },
+    /// How full the context is for the request about to be sent (estimated tokens).
+    Context { used: u64, limit: u64, elided: u32, compacted: bool },
     Stopped { reason: StopReason, message: String },
     /// Something the user should know that isn't an error (shown inline).
     Notice { message: String },
@@ -59,6 +66,11 @@ pub struct TurnStats {
     pub draft_accepted: u64,
     #[serde(default)]
     pub backend: String,
+    /// Tokens in the context after the last round (prompt + reply), and its size.
+    #[serde(default)]
+    pub ctx_used: u64,
+    #[serde(default)]
+    pub ctx_limit: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +99,8 @@ pub struct Engine {
     pub llama: LlamaCpp,
     pub web: crate::web::WebSlot,
     pub mcp: Arc<crate::mcp::Hub>,
+    /// Per-chat bytes-per-token, calibrated from real prompt sizes.
+    pub ratios: Ratios,
 }
 
 struct Ctx<'a> {
@@ -99,6 +113,12 @@ struct Ctx<'a> {
     cancel: &'a CancellationToken,
     /// URL keys the model may fetch without asking (search results, user messages).
     seen_urls: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Where relative paths and shell commands start (workspace, else the shell setting).
+    cwd: PathBuf,
+    /// Directory the shell may write in (code mode, allowlisted workspace).
+    shell_writable: Option<PathBuf>,
+    /// The model's context size (0 = unknown).
+    n_ctx: u64,
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -109,12 +129,65 @@ fn short(s: &str, n: usize) -> String {
 pub struct Effective {
     pub model_settings: ModelSettings,
     pub resolved: Vec<Resolved>,
+    /// The user's own system prompt (chat → preset → model), before the harness.
     pub system_prompt: String,
+}
+
+/// Everything about a chat that the harness derives before a request.
+struct Setup {
+    /// App settings with the mode's and the chat's tool switches and budgets applied.
+    settings: AppSettings,
+    chat_tools: ChatTools,
+    mode: ModeConfig,
+    workspace: Option<Workspace>,
+    eff: Effective,
+    caps: Vec<String>,
+    tools: Option<Vec<Value>>,
+    tool_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptPreview {
+    pub mode: String,
+    pub text: String,
+    /// The system prompt's tokens (estimated).
+    pub tokens_est: u64,
+    /// The tool definitions' tokens (estimated); they are sent with every request too.
+    pub tools_tokens_est: u64,
+    pub sections: Vec<Section>,
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextInfo {
+    /// Estimated tokens of the next request (system prompt, tools, history).
+    pub used: u64,
+    /// The context size; 0 = the model isn't loaded.
+    pub limit: u64,
+    pub compaction: Option<Compaction>,
+}
+
+/// The conversation as sent, and what the fitter knows about each stored message.
+struct Built {
+    msgs: Vec<Message>,
+    items: Vec<Item>,
+    /// Stored messages after the compaction point.
+    stored: Vec<StoredMessage>,
+}
+
+/// One tool call on its way through approval and execution.
+struct Call {
+    call_id: String,
+    name: String,
+    args: Value,
+    asks: bool,
+    /// Decided without running (refused, duplicate, over the cap).
+    pre: Option<(bool, String, String)>,
 }
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) }, web: Default::default(), mcp: Default::default() }
+        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) }, web: Default::default(), mcp: Default::default(), ratios: Ratios::default() }
     }
 
     pub fn is_llama(s: &AppSettings) -> bool {
@@ -180,22 +253,262 @@ impl Engine {
         }
     }
 
-    fn history(&self, chat_id: i64, system: &str) -> Result<Vec<Message>> {
-        let mut msgs = Vec::new();
+    /// The chat's mode id as it applies right now.
+    pub fn chat_mode_id(&self, chat_id: i64) -> Result<String> {
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        Ok(harness::chat_mode(&self.app_settings()?, &chat.overrides).id)
+    }
+
+    /// Mode, tool switches, workspace and tool definitions for a chat.
+    /// `connect` = connect enabled MCP servers first (a real turn).
+    async fn setup(&self, chat: &StoredChat, connect: Option<&dyn EventSink>) -> Result<Setup> {
+        let app = self.app_settings()?;
+        let (settings, chat_tools, mode) = harness::chat_settings(&app, &chat.overrides);
+        let eff = self.effective(chat.id)?;
+        let policy = Policy::new(&settings.policy)?;
+        let workspace = harness::chat_workspace(&policy, &chat.overrides);
+        let caps = self.capabilities(&settings, &chat.model).await;
+        let mut tools = caps.iter().any(|c| c == "tools").then(|| tools::definitions(&settings));
+        if let Some(t) = tools.as_mut()
+            && settings.mcp_servers.iter().any(|s| s.enabled)
+        {
+            if let Some(sink) = connect {
+                sink.emit(chat.id, TurnEvent::Status { message: "Connecting MCP servers…".into() });
+                self.mcp.sync(&settings.mcp_servers, policy.home()).await;
+            }
+            t.extend(self.mcp.definitions().await.into_iter().filter(|d| {
+                let name = d["function"]["name"].as_str().unwrap_or_default();
+                name.split_once("__").is_none_or(|(server, _)| chat_tools.mcp_on(server))
+            }));
+        }
+        let tools = tools.filter(|t| !t.is_empty());
+        let tool_names = tools
+            .iter()
+            .flatten()
+            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        Ok(Setup { settings, chat_tools, mode, workspace, eff, caps, tools, tool_names })
+    }
+
+    fn sections(&self, setup: &Setup, compaction: Option<&Compaction>) -> Result<Vec<Section>> {
+        let h = &setup.settings.harness;
+        let pinned = if h.enabled && h.pinned_notes { self.store.pinned_notes()? } else { Vec::new() };
+        let home = dirs::home_dir().unwrap_or_default();
+        Ok(harness::assemble(&harness::PromptInputs {
+            settings: &setup.settings,
+            mode: &setup.mode,
+            tools: &setup.tool_names,
+            workspace: setup.workspace.as_ref(),
+            pinned: &pinned,
+            compaction,
+            user_prompt: &setup.eff.system_prompt,
+            today: chrono::Local::now().date_naive(),
+            home: &home,
+        }))
+    }
+
+    /// The system prompt a chat's next reply would get, section by section.
+    pub async fn preview_prompt(&self, chat_id: i64) -> Result<PromptPreview> {
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        let setup = self.setup(&chat, None).await?;
+        let sections = self.sections(&setup, self.store.compaction(chat_id)?.as_ref())?;
+        let text = harness::join(&sections);
+        let bpt = self.ratios.get(chat_id);
+        let tools_bytes = setup.tools.as_ref().map_or(0, |t| serde_json::to_string(t).map_or(0, |s| s.len()));
+        Ok(PromptPreview {
+            mode: setup.mode.id.clone(),
+            tokens_est: context::tokens(text.len(), bpt),
+            tools_tokens_est: context::tokens(tools_bytes, bpt),
+            text,
+            sections,
+            tools: setup.tool_names,
+        })
+    }
+
+    /// The context size of a chat's model, if known without loading it.
+    fn known_ctx(&self, s: &AppSettings, model: &str, ms: &ModelSettings) -> u64 {
+        if Self::is_llama(s) {
+            self.llama.mgr.get(model).map(|srv| *srv.ctx.lock().unwrap()).unwrap_or(0)
+        } else {
+            ms.num_ctx.unwrap_or(4096)
+        }
+    }
+
+    fn backend_ctx(backend: &Chat, ms: &ModelSettings) -> u64 {
+        match backend {
+            Chat::Llama(s) => *s.ctx.lock().unwrap(),
+            Chat::Ollama(_) => ms.num_ctx.unwrap_or(4096),
+        }
+    }
+
+    /// How full a chat's context will be on its next request.
+    pub async fn context_info(&self, chat_id: i64) -> Result<ContextInfo> {
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        let setup = self.setup(&chat, None).await?;
+        let compaction = self.store.compaction(chat_id)?;
+        let system = harness::join(&self.sections(&setup, compaction.as_ref())?);
+        let built = self.build(chat_id, &system, compaction.as_ref())?;
+        let bytes = context::request_bytes(&built.msgs, setup.tools.as_deref());
+        Ok(ContextInfo {
+            used: context::tokens(bytes, self.ratios.get(chat_id)),
+            limit: self.known_ctx(&setup.settings, &chat.model, &setup.eff.model_settings),
+            compaction,
+        })
+    }
+
+    /// The conversation as the model sees it: after the compaction point,
+    /// elided tool results replaced, and thinking only on the current reply's
+    /// earlier rounds (models are trained without older reasoning).
+    fn build(&self, chat_id: i64, system: &str, compaction: Option<&Compaction>) -> Result<Built> {
+        let upto = compaction.map_or(0, |c| c.upto_message_id);
+        let stored: Vec<StoredMessage> = self.store.messages(chat_id)?.into_iter().filter(|m| m.id > upto).collect();
+        let last_user = stored.iter().rposition(|m| m.role == "user");
+        let mut msgs = Vec::with_capacity(stored.len() + 1);
         if !system.is_empty() {
             msgs.push(Message::new("system", system));
         }
-        for m in self.store.messages(chat_id)? {
-            msgs.push(Message {
-                role: m.role,
-                content: m.content,
-                // Earlier thinking is not sent back: models are trained without it.
-                thinking: None,
-                tool_calls: m.tool_calls.and_then(|v| serde_json::from_value(v).ok()),
-                tool_name: m.tool_name,
+        let mut items = Vec::with_capacity(stored.len());
+        for (i, m) in stored.iter().enumerate() {
+            let current = last_user.is_some_and(|u| i > u);
+            let elided = m.role == "tool" && m.meta.get("elided").and_then(Value::as_bool).unwrap_or(false);
+            let msg = Message {
+                role: m.role.clone(),
+                content: if elided { prompts::ELIDED.to_string() } else { m.content.clone() },
+                thinking: if m.role == "assistant" && current { m.thinking.clone().filter(|t| !t.is_empty()) } else { None },
+                tool_calls: m.tool_calls.clone().and_then(|v| serde_json::from_value(v).ok()),
+                tool_name: m.tool_name.clone(),
+            };
+            items.push(Item { id: m.id, is_tool: m.role == "tool" && !elided, bytes: context::request_bytes(std::slice::from_ref(&msg), None), current });
+            msgs.push(msg);
+        }
+        Ok(Built { msgs, items, stored })
+    }
+
+    /// Ask the model for a summary of `msgs` (and the previous summary).
+    async fn summarize(&self, backend: &Chat, model: &str, caps: &[String], n_ctx: u64, bpt: f64, previous: Option<&Compaction>, msgs: &[StoredMessage]) -> Result<String> {
+        let out_tokens = 1200u64;
+        let room = n_ctx.saturating_sub(out_tokens + 800).max(1024);
+        let transcript = context::transcript(previous.map(|c| c.summary.as_str()), msgs, (room as f64 * bpt * 0.9) as usize);
+        let mut options = serde_json::Map::new();
+        options.insert("temperature".into(), json!(0.3));
+        options.insert("num_predict".into(), json!(out_tokens));
+        let req = ChatRequest {
+            model: model.to_string(),
+            messages: vec![
+                Message::new("system", prompts::COMPACTION),
+                Message::new("user", format!("{transcript}\n\n---\n{}", prompts::COMPACTION_REQUEST)),
+            ],
+            tools: None,
+            think: caps.iter().any(|c| c == "thinking").then(|| json!(false)),
+            options,
+            keep_alive: None,
+            stream: true,
+            tool_choice: None,
+        };
+        let mut stream = backend.stream(&req).await?;
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if let Some(m) = &chunk.message {
+                text.push_str(&m.content);
+            }
+            if chunk.done {
+                break;
+            }
+        }
+        let text = text.trim().to_string();
+        anyhow::ensure!(!text.is_empty(), "the model returned an empty summary");
+        Ok(text)
+    }
+
+    /// Summarise everything before the last two exchanges and store it.
+    async fn compact_with(&self, chat_id: i64, model: &str, backend: &Chat, caps: &[String], n_ctx: u64, previous: Option<&Compaction>) -> Result<Compaction> {
+        let upto = previous.map_or(0, |c| c.upto_message_id);
+        let stored: Vec<StoredMessage> = self.store.messages(chat_id)?.into_iter().filter(|m| m.id > upto).collect();
+        let (point, n) = context::compaction_point(&stored).context("nothing to summarise yet: the last two exchanges always stay as they are")?;
+        let summary = self.summarize(backend, model, caps, n_ctx, self.ratios.get(chat_id), previous, &stored[..n]).await?;
+        let covered = previous.map_or(0, |c| c.messages_covered) + n as i64;
+        self.store.set_compaction(chat_id, point, &summary, covered)
+    }
+
+    /// Compact a chat now (the "Compact" button). Loads the model if needed.
+    pub async fn compact_chat(&self, chat_id: i64) -> Result<Compaction> {
+        let chat = self.store.chat(chat_id)?.context("no such chat")?;
+        let setup = self.setup(&chat, None).await?;
+        let backend = self.chat_backend(&setup.settings, &chat.model).await?;
+        let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings).max(4096);
+        let previous = self.store.compaction(chat_id)?;
+        self.compact_with(chat_id, &chat.model, &backend, &setup.caps, n_ctx, previous.as_ref()).await
+    }
+
+    /// Fit the next request into the context: drop old tool results, then
+    /// compact, then drop the current reply's older results. Everything dropped
+    /// stays dropped (marked in the store), so later requests share the prefix.
+    #[allow(clippy::too_many_arguments)]
+    async fn fit(
+        &self,
+        chat_id: i64,
+        model: &str,
+        setup: &Setup,
+        backend: &Chat,
+        n_ctx: u64,
+        system: &mut String,
+        compaction: &mut Option<Compaction>,
+        sink: &dyn EventSink,
+    ) -> Result<(Built, u64, u32, bool)> {
+        let bpt = self.ratios.get(chat_id);
+        let tools = setup.tools.as_deref();
+        let mut built = self.build(chat_id, system, compaction.as_ref())?;
+        let mut total = context::request_bytes(&built.msgs, tools);
+        let (mut elided, mut compacted) = (0u32, false);
+        if n_ctx == 0 {
+            return Ok((built, context::tokens(total, bpt), 0, false));
+        }
+        let budget = ((n_ctx - context::reserve(n_ctx)) as f64 * bpt) as usize;
+        let placeholder = prompts::ELIDED.len() + context::request_bytes(&[Message::new("tool", "")], None);
+        for pass in 0..3 {
+            if total <= budget {
+                break;
+            }
+            match pass {
+                0 | 2 => {
+                    let (ids, _) = context::plan_elisions(&built.items, total, budget, pass == 2, placeholder);
+                    for id in &ids {
+                        self.store.merge_message_meta(*id, &json!({"elided": true}))?;
+                    }
+                    elided += ids.len() as u32;
+                }
+                _ => {
+                    if !setup.settings.harness.context.auto_compact || context::compaction_point(&built.stored).is_none() {
+                        continue;
+                    }
+                    sink.emit(chat_id, TurnEvent::Status { message: "Summarizing earlier messages to fit the context…".into() });
+                    match self.compact_with(chat_id, model, backend, &setup.caps, n_ctx, compaction.as_ref()).await {
+                        Ok(c) => {
+                            sink.emit(chat_id, TurnEvent::Notice {
+                                message: format!("Earlier messages ({} so far) were summarized to fit the model's context.", c.messages_covered),
+                            });
+                            *compaction = Some(c);
+                            *system = harness::join(&self.sections(setup, compaction.as_ref())?);
+                            compacted = true;
+                        }
+                        Err(e) => sink.emit(chat_id, TurnEvent::Notice { message: format!("Couldn't summarize earlier messages: {e:#}") }),
+                    }
+                }
+            }
+            built = self.build(chat_id, system, compaction.as_ref())?;
+            total = context::request_bytes(&built.msgs, tools);
+        }
+        if total > budget {
+            sink.emit(chat_id, TurnEvent::Notice {
+                message: format!(
+                    "This conversation is about {} tokens, more than fits next to a reply in the model's {n_ctx}-token context. \
+                     Start a new chat, or give the model a larger context in its settings.",
+                    context::tokens(total, bpt)
+                ),
             });
         }
-        Ok(msgs)
+        Ok((built, context::tokens(total, bpt), elided, compacted))
     }
 
     /// Run one reply. `user_text = None` regenerates from the current history.
@@ -207,17 +520,7 @@ impl Engine {
         approver: &dyn Approver,
         cancel: CancellationToken,
     ) -> Result<TurnStats> {
-        let mut settings = self.app_settings()?;
         let chat = self.store.chat(chat_id)?.context("no such chat")?;
-        // This chat's tool switches (from the chat screen) over the app settings.
-        let chat_tools = ChatTools::from_overrides(&chat.overrides);
-        chat_tools.apply(&mut settings);
-        let eff = self.effective(chat_id)?;
-        let ollama = Ollama::new(&settings.ollama_host);
-        let policy = Policy::new(&settings.policy)?;
-        let caps = self.capabilities(&settings, &chat.model).await;
-        let has = |c: &str| caps.iter().any(|x| x == c);
-
         if let Some(text) = user_text {
             self.store.add_message(chat_id, "user", text, None, None, None, &json!({}))?;
             if self.store.messages(chat_id)?.len() == 1 && chat.title == "New chat" {
@@ -228,22 +531,17 @@ impl Engine {
         }
         self.store.touch_chat(chat_id)?;
 
-        let (mut options, mut think) = request_options(&eff.model_settings, &eff.resolved);
-        if !caps.is_empty() && !has("thinking") {
+        let setup = self.setup(&chat, Some(sink)).await?;
+        let settings = &setup.settings;
+        let ollama = Ollama::new(&settings.ollama_host);
+        let policy = Policy::new(&settings.policy)?;
+        let has = |c: &str| setup.caps.iter().any(|x| x == c);
+
+        let (mut options, mut think) = request_options(&setup.eff.model_settings, &setup.eff.resolved);
+        if !setup.caps.is_empty() && !has("thinking") {
             think = None; // Ollama returns 400 for think on a non-thinking model
         }
-        let mut tools = has("tools").then(|| tools::definitions(&settings));
-        if let Some(t) = tools.as_mut()
-            && settings.mcp_servers.iter().any(|s| s.enabled)
-        {
-            sink.emit(chat_id, TurnEvent::Status { message: "Connecting MCP servers…".into() });
-            self.mcp.sync(&settings.mcp_servers, policy.home()).await;
-            t.extend(self.mcp.definitions().await.into_iter().filter(|d| {
-                let name = d["function"]["name"].as_str().unwrap_or_default();
-                name.split_once("__").is_none_or(|(server, _)| chat_tools.mcp_on(server))
-            }));
-        }
-        let tools = tools.filter(|t| !t.is_empty());
+        let tools = setup.tools.clone();
         if settings.tools_web && tools.is_some() {
             self.web.prewarm(&settings.web);
         }
@@ -252,22 +550,26 @@ impl Engine {
             let texts = msgs.iter().filter(|m| m.role == "user" || (m.role == "tool" && m.tool_name.as_deref() == Some("web_search"))).map(|m| m.content.as_str());
             std::sync::Mutex::new(crate::web::seen_set(texts))
         };
-        let embedder = if Self::is_llama(&settings) {
-            Embedder::Llama { backend: &self.llama, settings: &settings }
+        let embedder = if Self::is_llama(settings) {
+            Embedder::Llama { backend: &self.llama, settings }
         } else {
             Embedder::Ollama(&ollama)
         };
-        let ctx = Ctx { chat_id, settings: &settings, policy: &policy, embedder, sink, approver, cancel: &cancel, seen_urls };
+        let cwd = match &setup.workspace {
+            Some(w) => w.path.clone(),
+            None => tools::policy::expand_home(&settings.shell.cwd, policy.home()),
+        };
+        let shell_writable = setup.workspace.as_ref().filter(|w| setup.mode.shell_writable && w.writable).map(|w| w.path.clone());
 
         // Start the model (llama.cpp) before the clock starts; loading can take a while.
-        let backend = if Self::is_llama(&settings) && self.llama.mgr.get(&chat.model).is_none() {
+        let backend = if Self::is_llama(settings) && self.llama.mgr.get(&chat.model).is_none() {
             sink.emit(chat_id, TurnEvent::Status { message: format!("Loading {}…", chat.model) });
             tokio::select! {
-                b = self.chat_backend(&settings, &chat.model) => b,
+                b = self.chat_backend(settings, &chat.model) => b,
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while loading")),
             }
         } else {
-            self.chat_backend(&settings, &chat.model).await
+            self.chat_backend(settings, &chat.model).await
         };
         let backend = match backend {
             Ok(b) => b,
@@ -276,14 +578,35 @@ impl Engine {
                 return Err(e);
             }
         };
-        let answer_on_budget = settings.thinking_budget_action == "answer" && matches!(backend, Chat::Llama(_));
+        let is_llama_backend = matches!(backend, Chat::Llama(_));
+        // Ollama loads inside the first request: say so until the first token.
+        let mut ollama_cold = !is_llama_backend
+            && ollama.ps().await.map(|ps| !ps.iter().any(|p| p.name == chat.model)).unwrap_or(false);
+        let answer_on_budget = settings.thinking_budget_action == "answer" && is_llama_backend;
+        let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings);
+        let ctx = Ctx { chat_id, settings, policy: &policy, embedder, sink, approver, cancel: &cancel, seen_urls, cwd, shell_writable, n_ctx };
+        let mut compaction = self.store.compaction(chat_id)?;
+        let mut system = harness::join(&self.sections(&setup, compaction.as_ref())?);
 
         let b: &Budgets = &settings.budgets;
         let started = Instant::now();
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds.max(1));
-        let mut stats = TurnStats { backend: if Self::is_llama(&settings) { "llama.cpp".into() } else { "ollama".into() }, ..Default::default() };
+        let mut stats = TurnStats {
+            backend: if Self::is_llama(settings) { "llama.cpp".into() } else { "ollama".into() },
+            ctx_limit: n_ctx,
+            ..Default::default()
+        };
         let mut tracker = ToolCallTracker::default();
+        // Outputs of this reply's read-only calls, for a call that is made again.
+        let mut earlier: std::collections::HashMap<String, String> = Default::default();
+        // Tools that succeeded in this reply (for the research source check).
+        let mut used_tools: std::collections::HashSet<String> = Default::default();
         let mut think_det = RepetitionDetector::new(settings.repetition.clone(), true);
+        // After the tool-call cap: one more round in which the model must answer.
+        let mut final_round = false;
+        // A round that ended with neither an answer nor a call gets one nudge per reply.
+        let mut nudged = false;
+        let mut nudge_now: Option<&'static str> = None;
 
         let mut last_reply: Option<i64> = None;
         let finish = |stats: &mut TurnStats, last_reply: Option<i64>| {
@@ -302,14 +625,29 @@ impl Engine {
             if b.total_tokens > 0 {
                 options.insert("num_predict".into(), json!(b.total_tokens.saturating_sub(used).max(1)));
             }
+            let (built, est, elided, compacted) =
+                self.fit(chat_id, &chat.model, &setup, &backend, n_ctx, &mut system, &mut compaction, sink).await?;
+            sink.emit(chat_id, TurnEvent::Context { used: est, limit: n_ctx, elided, compacted });
+            let mut msgs = built.msgs;
+            if let Some(nudge) = nudge_now.take() {
+                // Only in this request; not stored, not shown.
+                msgs.push(Message::new("user", nudge));
+            }
+            let req_bytes = context::request_bytes(&msgs, tools.as_deref());
+            let (round_tools, tool_choice) = match (&tools, final_round) {
+                (Some(t), true) if is_llama_backend => (Some(t.clone()), Some("none".to_string())),
+                (_, true) => (None, None),
+                (t, false) => (t.clone(), None),
+            };
             let req = ChatRequest {
                 model: chat.model.clone(),
-                messages: self.history(chat_id, &eff.system_prompt)?,
-                tools: tools.clone(),
+                messages: msgs,
+                tools: round_tools,
                 think: think.clone(),
                 options: options.clone(),
                 keep_alive: Some(json!(settings.keep_alive)),
                 stream: true,
+                tool_choice,
             };
             let mut answer_det = RepetitionDetector::new(settings.repetition.clone(), false);
             let (mut content, mut thinking) = (String::new(), String::new());
@@ -317,6 +655,9 @@ impl Engine {
             let mut stop: Option<StopReason> = None;
             let req_start = Instant::now();
 
+            if std::mem::take(&mut ollama_cold) {
+                sink.emit(chat_id, TurnEvent::Status { message: format!("Loading {}…", chat.model) });
+            }
             let stream = tokio::select! {
                 s = backend.stream(&req) => s,
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
@@ -402,12 +743,15 @@ impl Engine {
                     }
                 }
                 if chunk.done {
-                    stats.prompt_tokens += chunk.prompt_eval_count.unwrap_or(0);
+                    let prompt = chunk.prompt_eval_count.unwrap_or(0);
+                    stats.prompt_tokens += prompt;
                     stats.cached_prompt_tokens += chunk.prompt_eval_cached_count.unwrap_or(0);
-                    let fresh = chunk.prompt_eval_count.unwrap_or(0).saturating_sub(chunk.prompt_eval_cached_count.unwrap_or(0));
+                    let fresh = prompt.saturating_sub(chunk.prompt_eval_cached_count.unwrap_or(0));
                     if let Some(d) = chunk.prompt_eval_duration.filter(|d| *d > 0) {
                         stats.prompt_tokens_per_s = fresh as f64 / (d as f64 / 1e9);
                     }
+                    self.ratios.observe(chat_id, req_bytes, prompt);
+                    stats.ctx_used = prompt + chunk.eval_count.unwrap_or(0);
                     round_eval = chunk.eval_count.zip(chunk.eval_duration);
                     stats.draft_tokens += chunk.draft_n.unwrap_or(0);
                     stats.draft_accepted += chunk.draft_accepted.unwrap_or(0);
@@ -419,12 +763,38 @@ impl Engine {
                     }
                 }
             }
-            drop(stream); // closes the connection: Ollama stops generating
+            drop(stream); // closes the connection: the backend stops generating
             if let Some((n, d)) = round_eval.filter(|(n, d)| *n > 1 && *d > 0) {
                 stats.eval_tokens_per_s = (n - 1) as f64 / (d as f64 / 1e9);
             }
 
+            if final_round {
+                // Tools are off in the last round; whatever it tried to call is dropped,
+                // including a call typed out as text ("<tool_call>{…}").
+                calls.clear();
+                if let Some(i) = content.find("<tool_call>") {
+                    content.truncate(i);
+                    notices.push("The model tried to call another tool after its tool calls ran out; that part was left out.".into());
+                }
+            }
+            let mut salvaged = false;
+            if !final_round && calls.is_empty() && tools.is_some() && stop.is_none() {
+                // Calls the template parser missed: typed into the answer as text, or
+                // (Qwen3 does this) written inside the thinking before the reply ended.
+                let (found, rest) = salvage_tool_calls(&content);
+                if !found.is_empty() {
+                    calls = found;
+                    content = rest;
+                    salvaged = true;
+                } else if content.trim().is_empty() {
+                    calls = salvage_tool_calls(&thinking).0;
+                    salvaged = !calls.is_empty();
+                }
+            }
             let mut meta = json!({"round": round});
+            if salvaged {
+                meta["salvaged_calls"] = json!(true);
+            }
             if let Some(n) = swallowed {
                 let message = format!(
                     "The model generated {n} tokens that the backend did not return as text or a tool call \
@@ -456,51 +826,137 @@ impl Engine {
                 finish(&mut stats, last_reply);
                 return Ok(stats);
             }
-            if calls.is_empty() {
+            let silent = content.trim().is_empty() && (round > 1 || !thinking.trim().is_empty());
+            // Research: an answer from snippets alone, or citations without URLs.
+            let sources_gap = (setup.mode.verify_sources && !content.trim().is_empty())
+                .then(|| {
+                    if used_tools.contains("web_search") && !used_tools.contains("web_fetch") && !used_tools.contains("fetch_url") {
+                        Some(prompts::NUDGE_READ)
+                    } else if used_tools.contains("web_fetch") && !content.contains("http") {
+                        Some(prompts::NUDGE_SOURCES)
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+            if calls.is_empty() && !final_round && !nudged && tools.is_some() && (silent || announces_action(&content) || sources_gap.is_some()) {
+                // Stopped without acting: after thinking or tool rounds with no reply
+                // at all, after announcing a step ("Let me read the file.") without
+                // the call, or (research) with unread or unlisted sources. Asked once
+                // per reply to go on.
+                nudged = true;
+                nudge_now = Some(if silent { prompts::NUDGE } else { sources_gap.unwrap_or(prompts::NUDGE_ANNOUNCED) });
+                continue;
+            }
+            if calls.is_empty() || final_round {
                 break;
             }
 
+            // Decide every call first (in order: the duplicate and cap checks count
+            // calls), then run them: approval-free calls in parallel batches.
+            let mut prepared: Vec<Call> = Vec::with_capacity(calls.len());
             for (i, call) in calls.iter().enumerate() {
                 let name = call.function.name.clone();
                 let args = call.function.arguments.clone();
                 let call_id = call.id.clone().unwrap_or_else(|| format!("r{round}c{i}"));
                 stats.tool_calls += 1;
                 let verdict = tracker.check(&name, &args, b.tool_calls);
-                if let ToolCallVerdict::Stop(r) = verdict {
-                    self.store.audit(Some(chat_id), Some(&chat.model), &name, &args, "refused", false, &r.message())?;
-                    let id = self.store.add_message(chat_id, "assistant", "", None, None, None, &json!({"stop": {"reason": r, "message": r.message()}}))?;
-                    sink.emit(chat_id, TurnEvent::Stopped { message: r.message(), reason: r });
-                    finish(&mut stats, Some(id));
-                    return Ok(stats);
-                }
-                let allowed = tool_allowed(&settings, &chat_tools, &name);
-                let asks = allowed && self.needs_approval(&ctx, &name, &args).await;
-                sink.emit(chat_id, TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: asks });
-                let (ok, decision, output) = if !allowed {
-                    (false, "refused".to_string(), format!("error: the tool {name} is turned off in this chat; answer without it"))
-                } else if matches!(verdict, ToolCallVerdict::Duplicate) {
-                    (false, "refused".to_string(), "error: this exact call (same tool, same arguments) was already made in this reply; use its earlier result instead of repeating it".to_string())
-                } else {
-                    let wait_start = tokio::time::Instant::now();
-                    let r = self.execute(&ctx, &call_id, &name, &args).await;
-                    // Time spent waiting for the user doesn't count against the wall clock.
-                    if asks {
-                        deadline += wait_start.elapsed();
+                let allowed = tool_allowed(settings, &setup.chat_tools, &name);
+                let refuse = |msg: &str| Some((false, "refused".to_string(), msg.to_string()));
+                let pre = match verdict {
+                    ToolCallVerdict::Stop(r) => {
+                        if !final_round {
+                            final_round = true;
+                            let message = format!("{}; the model was asked to answer with what it has.", r.message().trim_start_matches("stopped: "));
+                            sink.emit(chat_id, TurnEvent::Notice { message });
+                        }
+                        refuse(if matches!(r, StopReason::RepeatedToolCall { .. }) { prompts::REPEATED_CALL } else { prompts::TOOL_CAP_REACHED })
                     }
-                    r
+                    _ if !allowed => refuse(&format!("error: the tool {name} is turned off in this chat; answer without it")),
+                    // A read-only call made again gets its result again (the model may
+                    // have lost track of which parallel result was which); anything else
+                    // is refused.
+                    ToolCallVerdict::Duplicate => match earlier.get(&call_key(&name, &args)) {
+                        Some(prev) if tools::gate(&name) == Gate::Auto => Some((true, "auto".to_string(), format!("{}\n{prev}", prompts::DUPLICATE_RESENT))),
+                        _ => refuse(prompts::DUPLICATE_CALL),
+                    },
+                    ToolCallVerdict::Run => None,
                 };
-                self.store.audit(Some(chat_id), Some(&chat.model), &name, &args, &decision, ok, &output)?;
-                sink.emit(chat_id, TurnEvent::ToolResult { call_id, name: name.clone(), ok, decision: decision.clone(), output: short(&output, 4000) });
-                self.store.add_message(chat_id, "tool", &output, None, None, Some(&name), &json!({"decision": decision, "ok": ok, "args": args}))?;
+                let asks = pre.is_none() && self.needs_approval(&ctx, &name, &args).await;
+                sink.emit(chat_id, TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: asks });
+                prepared.push(Call { call_id, name, args, asks, pre });
+            }
+            let parallel = settings.harness.parallel_tools;
+            let mut i = 0;
+            while i < prepared.len() {
+                let mut j = i + 1;
+                if parallel && !prepared[i].asks {
+                    while j < prepared.len() && !prepared[j].asks {
+                        j += 1;
+                    }
+                }
+                let batch = &prepared[i..j];
+                let results = futures_util::future::join_all(batch.iter().map(|c| self.run_call(&ctx, &chat.model, c))).await;
+                for (c, (output, meta, waited)) in batch.iter().zip(results) {
+                    // Time spent waiting for the user doesn't count against the wall clock.
+                    deadline += waited;
+                    self.store.add_message(chat_id, "tool", &output, None, None, Some(&c.name), &meta)?;
+                    if meta["ok"] == true && c.pre.is_none() {
+                        used_tools.insert(c.name.clone());
+                    }
+                    if meta["decision"] == "auto" && meta["ok"] == true && c.pre.is_none() {
+                        earlier.insert(call_key(&c.name, &c.args), output.clone());
+                    }
+                    // An approved action (write, command, note change) can change what
+                    // any call returns: running the tests again after an edit is no repeat.
+                    if meta["decision"] == "approved" && meta["ok"] == true {
+                        tracker.changed_by(&c.name, &c.args);
+                        earlier.clear();
+                    }
+                }
                 if cancel.is_cancelled() {
                     sink.emit(chat_id, TurnEvent::Stopped { message: StopReason::User.message(), reason: StopReason::User });
                     finish(&mut stats, last_reply);
                     return Ok(stats);
                 }
+                i = j;
             }
         }
         finish(&mut stats, last_reply);
         Ok(stats)
+    }
+
+    /// Execute (or apply the decision for) one call, log it, cap its output for
+    /// the context and tell the UI. Returns (output for the model, stored meta,
+    /// time spent waiting for the user's approval).
+    async fn run_call(&self, ctx: &Ctx<'_>, model: &str, c: &Call) -> (String, Value, Duration) {
+        let started = Instant::now();
+        let (ok, decision, output) = match &c.pre {
+            Some(p) => p.clone(),
+            None => self.execute(ctx, &c.call_id, &c.name, &c.args).await,
+        };
+        let waited = if c.asks { started.elapsed() } else { Duration::ZERO };
+        let _ = self.store.audit(Some(ctx.chat_id), Some(model), &c.name, &c.args, &decision, ok, &output);
+        let cap = self.tool_cap_bytes(ctx);
+        let (output, cut) = context::cap_tool_output(&c.name, &output, cap);
+        let mut meta = json!({"decision": decision, "ok": ok, "args": c.args});
+        if let Some((shown, total)) = cut {
+            meta["truncated"] = json!({"shown": shown, "total": total});
+        }
+        ctx.sink.emit(
+            ctx.chat_id,
+            TurnEvent::ToolResult { call_id: c.call_id.clone(), name: c.name.clone(), ok, decision, output: short(&output, 4000) },
+        );
+        (output, meta, waited)
+    }
+
+    /// Largest tool result (bytes) that goes into the context.
+    fn tool_cap_bytes(&self, ctx: &Ctx<'_>) -> usize {
+        if ctx.n_ctx == 0 {
+            return 24_000;
+        }
+        let share = ctx.settings.harness.context.tool_result_share.clamp(0.05, 0.9);
+        ((ctx.n_ctx as f64 * share * self.ratios.get(ctx.chat_id)) as usize).max(2000)
     }
 
     async fn ask(&self, ctx: &Ctx<'_>, req: ApprovalRequest) -> bool {
@@ -530,67 +986,95 @@ impl Engine {
         }
     }
 
+    fn approval(ctx: &Ctx<'_>, tool: &str, title: impl Into<String>) -> ApprovalRequest {
+        ApprovalRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            chat_id: ctx.chat_id,
+            tool: tool.into(),
+            title: title.into(),
+            path: None,
+            diff: None,
+            command: None,
+            details: String::new(),
+        }
+    }
+
     /// Run one tool call. Returns (ok, decision, output for the model).
     async fn execute(&self, ctx: &Ctx<'_>, call_id: &str, name: &str, args: &Value) -> (bool, String, String) {
-        let cwd = tools::policy::expand_home(&ctx.settings.shell.cwd, ctx.policy.home());
+        let cwd = &ctx.cwd;
         let res: Result<(String, String)> = async {
             match name {
                 "list_dir" => {
-                    let p = arg_str(args, &["path", "dir", "directory"]).unwrap_or_else(|| "~".into());
-                    Ok(("auto".into(), tools::fs::list_dir(ctx.policy, &p, &cwd)?))
+                    let p = arg_str(args, &["path", "dir", "directory"]).unwrap_or_else(|| ".".into());
+                    Ok(("auto".into(), tools::fs::list_dir(ctx.policy, &p, cwd)?))
                 }
                 "read_file" => {
                     let p = arg_str(args, &["path", "file"]).context("missing path")?;
                     let off = arg_i64(args, "offset_line").unwrap_or(1).max(1) as usize;
                     let max = arg_i64(args, "max_lines").unwrap_or(0).max(0) as usize;
-                    Ok(("auto".into(), tools::fs::read_file(ctx.policy, &p, &cwd, off, max)?))
+                    Ok(("auto".into(), tools::fs::read_file(ctx.policy, &p, cwd, off, max)?))
                 }
                 "search_files" => {
-                    let p = arg_str(args, &["path", "dir", "root"]).unwrap_or_else(|| "~".into());
+                    let p = arg_str(args, &["path", "dir", "root"]).unwrap_or_else(|| ".".into());
                     let q = arg_str(args, &["query", "pattern"]).context("missing query")?;
                     let glob = arg_str(args, &["glob"]);
-                    Ok(("auto".into(), tools::fs::search_files(ctx.policy, &p, &cwd, &q, arg_bool(args, "regex"), glob.as_deref())?))
+                    Ok(("auto".into(), tools::fs::search_files(ctx.policy, &p, cwd, &q, arg_bool(args, "regex"), glob.as_deref())?))
                 }
-                "write_file" => {
+                "find_files" => {
+                    let p = arg_str(args, &["path", "dir", "root"]).unwrap_or_else(|| ".".into());
+                    let pat = arg_str(args, &["pattern", "glob", "name", "query"]).context("missing pattern")?;
+                    Ok(("auto".into(), tools::find::find_files(ctx.policy, &p, cwd, &pat)?))
+                }
+                "write_file" | "edit_file" => {
                     let p = arg_str(args, &["path", "file"]).context("missing path")?;
-                    let content = arg_str(args, &["content", "text"]).context("missing content")?;
-                    let w = tools::fs::prepare_write(ctx.policy, &p, &cwd, &content)?;
+                    let w = if name == "write_file" {
+                        let content = arg_str(args, &["content", "text"]).context("missing content")?;
+                        tools::fs::prepare_write(ctx.policy, &p, cwd, &content)?
+                    } else {
+                        let old = arg_str(args, &["old_text", "old_string", "old", "search"]).context("missing old_text")?;
+                        let new = arg_str(args, &["new_text", "new_string", "new", "replace"]).context("missing new_text")?;
+                        tools::edit::prepare_edit(ctx.policy, &p, cwd, &old, &new, arg_bool(args, "replace_all"))?
+                    };
+                    let title = match (name, w.existed) {
+                        ("edit_file", _) => "Edit this file?",
+                        (_, true) => "Overwrite file?",
+                        _ => "Create file?",
+                    };
                     let req = ApprovalRequest {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        chat_id: ctx.chat_id,
-                        tool: name.into(),
-                        title: if w.existed { "Overwrite file?".into() } else { "Create file?".into() },
                         path: Some(w.path.display().to_string()),
                         diff: Some(w.diff.clone()),
-                        command: None,
-                        details: format!("{} bytes", content.len()),
+                        details: format!("{} bytes", w.new_content.len()),
+                        ..Self::approval(ctx, name, title)
                     };
                     if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), "the user declined this write".into()));
+                        return Ok(("denied".into(), declined("the user declined this change")));
                     }
-                    Ok(("approved".into(), tools::fs::commit_write(ctx.policy, &w)?))
+                    let done = tools::fs::commit_write(ctx.policy, &w)?;
+                    Ok(("approved".into(), write_summary(name, &done, &w.diff)))
                 }
                 "run_shell" => {
                     let cmd = arg_str(args, &["command", "cmd"]).context("missing command")?;
                     sandbox::check_command(&cmd)?;
                     let s = &ctx.settings.shell;
+                    let files = match &ctx.shell_writable {
+                        Some(w) => format!("read-only filesystem except {} (writable)", display_path(w, ctx.policy.home())),
+                        None => "read-only filesystem".into(),
+                    };
                     let req = ApprovalRequest {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        chat_id: ctx.chat_id,
-                        tool: name.into(),
-                        title: "Run this command?".into(),
-                        path: None,
-                        diff: None,
                         command: Some(cmd.clone()),
                         details: format!(
-                            "Sandboxed: read-only filesystem, no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
-                            s.tmp_size_mb, s.timeout_secs, s.max_output_bytes / 1024, cwd.display()
+                            "Sandboxed: {files}, no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
+                            s.tmp_size_mb,
+                            s.timeout_secs,
+                            s.max_output_bytes / 1024,
+                            display_path(cwd, ctx.policy.home())
                         ),
+                        ..Self::approval(ctx, name, "Run this command?")
                     };
                     if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), "the user declined to run this command".into()));
+                        return Ok(("denied".into(), declined("the user declined to run this command")));
                     }
-                    let out = sandbox::run(&cmd, ctx.policy, s).await?;
+                    let out = sandbox::run_in(&cmd, ctx.policy, s, cwd, ctx.shell_writable.as_deref()).await?;
                     let mut text = format!("exit code: {}\n", out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "killed".into()));
                     if out.timed_out {
                         text.push_str(&format!("timed out after {} s\n", s.timeout_secs));
@@ -608,7 +1092,7 @@ impl Engine {
                 }
                 "search_memory" => {
                     let q = arg_str(args, &["query", "q"]).context("missing query")?;
-                    let r = tools::memory::search(&self.store, &ctx.embedder,&ctx.settings.embedding_model, &q, 6).await?;
+                    let r = tools::memory::search(&self.store, &ctx.embedder, &ctx.settings.embedding_model, &q, 6).await?;
                     ctx.sink.emit(
                         ctx.chat_id,
                         TurnEvent::MemoryLookup { call_id: call_id.into(), kind: "search".into(), query: q.clone(), method: r.method.clone(), hits: json!(r.hits) },
@@ -622,48 +1106,94 @@ impl Engine {
                 }
                 "read_note" => {
                     let id = arg_i64(args, "id").context("missing id")?;
-                    let n = self.store.note(id)?.with_context(|| format!("no note with id {id}"))?;
+                    let n = self.store.note(id)?.with_context(|| format!("no note with id {id}; use search_memory or list_notes to find ids"))?;
                     ctx.sink.emit(
                         ctx.chat_id,
                         TurnEvent::MemoryLookup { call_id: call_id.into(), kind: "read".into(), query: format!("note {id}"), method: "id".into(), hits: json!([{"id": n.id, "title": n.title}]) },
                     );
                     Ok(("auto".into(), format!("# {}\n\n{}", n.title, n.body)))
                 }
-                "create_note" | "update_note" => {
-                    let body = arg_str(args, &["body", "content", "text"]).context("missing body")?;
-                    let (old_title, old_body, id) = if name == "update_note" {
-                        let id = arg_i64(args, "id").context("missing id")?;
-                        let n = self.store.note(id)?.with_context(|| format!("no note with id {id}"))?;
-                        (n.title, n.body, Some(id))
-                    } else {
+                "list_notes" => {
+                    let limit = arg_i64(args, "limit").unwrap_or(30).clamp(1, 200) as usize;
+                    let notes = self.store.notes()?;
+                    if notes.is_empty() {
+                        return Ok(("auto".into(), "no notes yet".into()));
+                    }
+                    let mut text: Vec<String> = notes
+                        .iter()
+                        .take(limit)
+                        .map(|n| format!("[note {}] {}{} — {}", n.id, n.title, if n.pinned { " (pinned)" } else { "" }, n.updated_at.get(..10).unwrap_or("")))
+                        .collect();
+                    if notes.len() > limit {
+                        text.push(format!("… {} more; use search_memory to find others", notes.len() - limit));
+                    }
+                    ctx.sink.emit(
+                        ctx.chat_id,
+                        TurnEvent::MemoryLookup {
+                            call_id: call_id.into(),
+                            kind: "list".into(),
+                            query: "recent notes".into(),
+                            method: "list".into(),
+                            hits: json!(notes.iter().take(limit).map(|n| json!({"id": n.id, "title": n.title})).collect::<Vec<_>>()),
+                        },
+                    );
+                    Ok(("auto".into(), text.join("\n")))
+                }
+                "create_note" | "update_note" | "append_note" => {
+                    let (old_title, old_body, id) = if name == "create_note" {
                         (String::new(), String::new(), None)
+                    } else {
+                        let id = arg_i64(args, "id").context("missing id")?;
+                        let n = self.store.note(id)?.with_context(|| format!("no note with id {id}; use search_memory or list_notes to find ids"))?;
+                        (n.title, n.body, Some(id))
                     };
-                    let title = arg_str(args, &["title"]).unwrap_or_else(|| old_title.clone());
+                    let body = if name == "append_note" {
+                        let text = arg_str(args, &["text", "content", "body"]).context("missing text")?;
+                        anyhow::ensure!(!text.trim().is_empty(), "nothing to append");
+                        let sep = if old_body.trim().is_empty() { "" } else if old_body.ends_with('\n') { "\n" } else { "\n\n" };
+                        format!("{old_body}{sep}{}", text.trim_end())
+                    } else {
+                        arg_str(args, &["body", "content", "text"]).context("missing body")?
+                    };
+                    let title = arg_str(args, &["title"]).filter(|_| name != "append_note").unwrap_or_else(|| old_title.clone());
                     anyhow::ensure!(!title.trim().is_empty(), "missing title");
                     let diff = tools::fs::unified_diff(&format!("# {old_title}\n\n{old_body}\n"), &format!("# {title}\n\n{body}\n"), "note");
-                    let req = ApprovalRequest {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        chat_id: ctx.chat_id,
-                        tool: name.into(),
-                        title: if id.is_some() { "Let the model edit this note?".into() } else { "Let the model save a note?".into() },
-                        path: None,
-                        diff: Some(diff),
-                        command: None,
-                        details: title.clone(),
+                    let ask = match name {
+                        "create_note" => "Let the model save a note?",
+                        "append_note" => "Let the model add to this note?",
+                        _ => "Let the model edit this note?",
                     };
+                    let req = ApprovalRequest { diff: Some(diff), details: title.clone(), ..Self::approval(ctx, name, ask) };
                     if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), "the user declined this note change".into()));
+                        return Ok(("denied".into(), declined("the user declined this note change")));
                     }
                     match id {
                         Some(id) => {
                             self.store.update_note(id, &title, &body)?;
-                            Ok(("approved".into(), format!("note {id} updated")))
+                            Ok(("approved".into(), format!("note {id} ({title}) updated")))
                         }
                         None => {
                             let id = self.store.create_note(&title, &body, "model")?;
-                            Ok(("approved".into(), format!("saved as note {id}")))
+                            Ok(("approved".into(), format!("saved as note {id} ({title})")))
                         }
                     }
+                }
+                "update_plan" => {
+                    let steps = parse_plan(args)?;
+                    let count = |s: &str| steps.iter().filter(|x| x["status"] == s).count();
+                    let (done, doing, todo) = (count("done"), count("in_progress"), count("pending"));
+                    ctx.sink.emit(ctx.chat_id, TurnEvent::Plan { steps: Value::Array(steps.clone()) });
+                    let next = steps.iter().find(|x| x["status"] == "in_progress").or_else(|| steps.iter().find(|x| x["status"] == "pending"));
+                    let mut text = format!("plan updated: {done} done, {doing} in progress, {todo} pending");
+                    if let Some(n) = next {
+                        text.push_str(&format!("; now: {}", n["step"].as_str().unwrap_or("")));
+                    }
+                    Ok(("auto".into(), text))
+                }
+                "calculate" => {
+                    let e = arg_str(args, &["expression", "expr", "input"]).context("missing expression")?;
+                    let r = tools::calc::evaluate(&e)?;
+                    Ok(("auto".into(), format!("{e} = {r}")))
                 }
                 "web_search" => {
                     anyhow::ensure!(ctx.settings.tools_web, "web search is turned off in settings");
@@ -711,17 +1241,12 @@ impl Engine {
                     let mut decision = "auto";
                     if self.needs_approval(ctx, name, args).await {
                         let req = ApprovalRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            chat_id: ctx.chat_id,
-                            tool: name.into(),
-                            title: "Let the model open this web page?".into(),
                             path: Some(url.clone()),
-                            diff: None,
-                            command: None,
                             details: "This URL wasn't in a search result or one of your messages. Opening a URL the model wrote can send data to that site (in the address itself).".into(),
+                            ..Self::approval(ctx, name, "Let the model open this web page?")
                         };
                         if !self.ask(ctx, req).await {
-                            return Ok(("denied".into(), "the user declined to open this URL".into()));
+                            return Ok(("denied".into(), declined("the user declined to open this URL")));
                         }
                         decision = "approved";
                     }
@@ -739,21 +1264,18 @@ impl Engine {
                     Ok((decision.into(), kestrel_search::format_page(&p)))
                 }
                 other => {
-                    let Some((conn, tool)) = self.mcp.resolve(other).await else { anyhow::bail!("unknown tool {other}") };
+                    let Some((conn, tool)) = self.mcp.resolve(other).await else {
+                        anyhow::bail!("unknown tool {other}; use only the tools listed for this chat")
+                    };
                     let mut decision = "auto";
                     if crate::mcp::needs_approval(conn.config(), &tool) {
                         let req = ApprovalRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            chat_id: ctx.chat_id,
-                            tool: other.into(),
-                            title: format!("Run {} on MCP server {}?", tool.name, conn.config().name),
-                            path: None,
-                            diff: None,
                             command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
                             details: tool.description.chars().take(300).collect(),
+                            ..Self::approval(ctx, other, format!("Run {} on MCP server {}?", tool.name, conn.config().name))
                         };
                         if !self.ask(ctx, req).await {
-                            return Ok(("denied".into(), "the user declined this tool call".into()));
+                            return Ok(("denied".into(), declined("the user declined this tool call")));
                         }
                         decision = "approved";
                     }
@@ -779,10 +1301,169 @@ impl Engine {
     }
 }
 
+/// Does the answer end by announcing a step it didn't take ("Let's read the
+/// file.", "I'll now run the tests.")? The most common small-model failure in
+/// tool use: the reply ends there and the user is left waiting.
+fn announces_action(content: &str) -> bool {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:(?:now|next|so|ok(?:ay)?|first|then)[,:]?\s+)*(?:let me|let's|let us|i'll|i will|i'm going to|i am going to|i need to|i should|i'll go ahead and)\s+(?:now\s+|first\s+|next\s+|quickly\s+)?(?:read|check|look|open|run|re-?run|search|fetch|find|edit|fix|update|create|write|list|inspect|examine|test|verify|try|apply|add|call|use|view|correct|change|modify|make)\b",
+        )
+        .unwrap()
+    });
+    let t = content.trim_end();
+    if t.is_empty() || t.ends_with("```") {
+        return false;
+    }
+    // The last sentence (or line).
+    let body = t.trim_end_matches(['.', '!', ':', '…']);
+    let last = body.rsplit(['.', '!', '?', '\n']).next().unwrap_or(body).trim();
+    !last.to_lowercase().starts_with("let me know") && RE.is_match(last)
+}
+
+/// Hermes-style calls (`<tool_call>{"name": …, "arguments": …}</tool_call>`)
+/// written as plain text, which the template's parser didn't turn into calls.
+/// Returns the calls and the text without them (unparseable blocks are kept).
+fn salvage_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
+    const OPEN: &str = "<tool_call>";
+    let (mut calls, mut rest, mut s) = (Vec::new(), String::new(), text);
+    while let Some(i) = s.find(OPEN) {
+        rest.push_str(&s[..i]);
+        let body = s[i + OPEN.len()..].trim_start();
+        let mut it = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+        let (Some(Ok(v)), end) = (it.next(), it.byte_offset()) else {
+            rest.push_str(&s[i..]);
+            s = "";
+            break;
+        };
+        if let Some(name) = v["name"].as_str().filter(|n| !n.is_empty()) {
+            let arguments = match v.get("arguments").or_else(|| v.get("parameters")) {
+                Some(Value::String(a)) => serde_json::from_str(a).unwrap_or_else(|_| Value::String(a.clone())),
+                Some(a) => a.clone(),
+                None => json!({}),
+            };
+            calls.push(ToolCall { id: None, function: crate::ollama::ToolCallFunction { name: name.to_string(), arguments } });
+        }
+        let tail = body[end..].trim_start();
+        s = tail.strip_prefix("</tool_call>").unwrap_or(tail);
+    }
+    rest.push_str(s);
+    (calls, rest.trim().to_string())
+}
+
+/// Result text for an applied write. An edit shows its diff, so the model sees
+/// exactly what it changed (and notices when it deleted something it meant to
+/// keep, a common slip when "adding" code by replacing an anchor).
+fn write_summary(tool: &str, done: &str, diff: &str) -> String {
+    let body: Vec<&str> = diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect();
+    let added = body.iter().filter(|l| l.starts_with('+')).count();
+    let removed = body.iter().filter(|l| l.starts_with('-')).count();
+    if tool != "edit_file" {
+        return format!("{done} (+{added} −{removed} lines)");
+    }
+    let mut hunks = body.join("\n");
+    if hunks.len() > 1500 {
+        let mut cut = 1500;
+        while !hunks.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        hunks.truncate(cut);
+        hunks.push_str("\n[…]");
+    }
+    format!("{done} (+{added} −{removed} lines). The change, as a diff (- removed, + added):\n{hunks}")
+}
+
+/// Identity of a call (tool + arguments, key order ignored).
+fn call_key(name: &str, args: &Value) -> String {
+    format!("{name}\u{0}{}", canonical_json(args))
+}
+
+/// Result text for a call the user declined, with the "don't retry" rule next to it.
+fn declined(what: &str) -> String {
+    format!("{what}.{}", prompts::DECLINED_SUFFIX)
+}
+
+/// update_plan's steps, normalised: [{step, status}] with status pending |
+/// in_progress | done. Accepts plain strings and a few status spellings.
+fn parse_plan(args: &Value) -> Result<Vec<Value>> {
+    let raw = args.get("steps").or_else(|| args.get("plan")).context("missing steps")?;
+    let raw = match raw {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::Array(s.lines().map(|l| json!(l)).collect())),
+        v => v.clone(),
+    };
+    let items = raw.as_array().context("steps must be a list")?;
+    let mut out = Vec::new();
+    for it in items.iter().take(30) {
+        let (step, status) = match it {
+            Value::String(s) => (s.clone(), "pending".to_string()),
+            v => (
+                arg_str(v, &["step", "text", "title", "description"]).unwrap_or_default(),
+                arg_str(v, &["status", "state"]).unwrap_or_else(|| "pending".into()),
+            ),
+        };
+        let step = step.trim().to_string();
+        if step.is_empty() {
+            continue;
+        }
+        let status = match status.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "done" | "completed" | "complete" | "finished" => "done",
+            "in_progress" | "active" | "doing" | "current" | "started" => "in_progress",
+            _ => "pending",
+        };
+        out.push(json!({"step": step, "status": status}));
+    }
+    anyhow::ensure!(!out.is_empty(), "the plan has no steps");
+    Ok(out)
+}
+
 /// Paths as the UI shows them (home as ~).
 pub fn display_path(p: &Path, home: &Path) -> String {
     match p.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => p.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spots_announced_but_untaken_steps() {
+        assert!(announces_action("I'll now check the implementation in `stats.py`. Let's read the file."));
+        assert!(announces_action("The tests fail.\n\nNow, let me run the tests again:"));
+        assert!(announces_action("OK, I'll fix the variance function."));
+        assert!(!announces_action("Fixed the bug; all tests pass. Let me know if you need anything else."));
+        assert!(!announces_action("Here's how:\n```sh\nlet me run\n```"));
+        assert!(!announces_action("The answer is 42."));
+        assert!(!announces_action("Let me explain: variance divides by n."));
+        assert!(!announces_action(""));
+    }
+
+    #[test]
+    fn salvages_calls_typed_as_text() {
+        let t = "Let me look.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>";
+        let (c, rest) = salvage_tool_calls(t);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].function.name, "read_file");
+        assert_eq!(c[0].function.arguments, json!({"path": "a.py"}));
+        assert_eq!(rest, "Let me look.");
+        // Arguments as a JSON string, no closing tag, two calls.
+        let (c, _) = salvage_tool_calls("<tool_call>{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}</tool_call><tool_call>{\"name\":\"b\"}");
+        assert_eq!((c[0].function.arguments.clone(), c[1].function.name.as_str()), (json!({"x": 1}), "b"));
+        // Not JSON: nothing salvaged, text kept.
+        let (c, rest) = salvage_tool_calls("I would use <tool_call> here");
+        assert!(c.is_empty() && rest.contains("<tool_call> here"));
+        assert!(salvage_tool_calls("no calls").0.is_empty());
+    }
+
+    #[test]
+    fn plan_parsing() {
+        let p = parse_plan(&json!({"steps": [{"step": "a", "status": "completed"}, {"text": "b", "status": "In Progress"}, "c", {"step": " "}]})).unwrap();
+        assert_eq!(p, vec![json!({"step": "a", "status": "done"}), json!({"step": "b", "status": "in_progress"}), json!({"step": "c", "status": "pending"})]);
+        let p = parse_plan(&json!({"steps": "[{\"step\":\"x\",\"status\":\"done\"}]"})).unwrap();
+        assert_eq!(p[0]["status"], "done");
+        assert!(parse_plan(&json!({"steps": []})).is_err());
     }
 }

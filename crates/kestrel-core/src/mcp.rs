@@ -125,6 +125,10 @@ impl Conn {
                 let cmd = crate::tools::policy::expand_home(cfg.command.trim(), home);
                 let cwd = if cfg.cwd.trim().is_empty() { home.to_path_buf() } else { crate::tools::policy::expand_home(cfg.cwd.trim(), home) };
                 let mut c = tokio::process::Command::new(&cmd);
+                // Kestrel's own HF token stays out of MCP servers (set it in the server's env to pass one).
+                for k in crate::hf_auth::TOKEN_ENV {
+                    c.env_remove(k);
+                }
                 c.args(&cfg.args).envs(&cfg.env).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
                 let mut child = c.spawn().with_context(|| format!("could not start {}", cmd.display()))?;
                 let stdin = child.stdin.take().unwrap();

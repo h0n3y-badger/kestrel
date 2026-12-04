@@ -1,5 +1,6 @@
 // Stored messages and live turn events both become a flat list of items:
-// user, thinking, answer, tool (incl. memory lookups), stop, notice, error.
+// user, thinking, answer, tool (incl. memory lookups and update_plan checklists),
+// stop, notice, error.
 
 export function itemsFromMessages(messages) {
   const items = [];
@@ -19,9 +20,14 @@ export function itemsFromMessages(messages) {
       if (m.meta?.stop) items.push({ kind: 'stop', id: m.id, message: m.meta.stop.message });
     } else if (m.role === 'tool') {
       const it = pendingTools.shift();
-      const res = { output: m.content, ok: m.meta?.ok ?? true, decision: m.meta?.decision ?? '' };
-      if (it) it.result = res;
-      else items.push({ kind: 'tool', id: m.id, name: m.tool_name, args: m.meta?.args ?? {}, result: res });
+      // elided: dropped from the model's context; truncated: {shown, total} chars kept.
+      const res = { output: m.content, ok: m.meta?.ok ?? true, decision: m.meta?.decision ?? '', elided: !!m.meta?.elided, truncated: m.meta?.truncated ?? null };
+      const steps = m.tool_name === 'update_plan' && Array.isArray(m.meta?.args?.steps) ? m.meta.args.steps : undefined;
+      if (it) {
+        it.result = res;
+        it.msgId = m.id;
+        if (steps) it.steps = steps;
+      } else items.push({ kind: 'tool', id: m.id, msgId: m.id, name: m.tool_name, args: m.meta?.args ?? {}, result: res, steps });
     }
   }
   return items;
@@ -57,6 +63,13 @@ export function applyEvent(items, ev) {
     case 'tool_result': {
       const it = items.findLast((i) => i.kind === 'tool' && i.callId === ev.call_id);
       if (it) it.result = { output: ev.output, ok: ev.ok, decision: ev.decision };
+      break;
+    }
+    case 'plan': {
+      // The checklist as the core accepted it; belongs to the latest update_plan call.
+      const it = items.findLast((i) => i.kind === 'tool' && i.name === 'update_plan');
+      if (it && (!it.steps || !it.result)) it.steps = ev.steps;
+      else items.push({ kind: 'tool', name: 'update_plan', args: { steps: ev.steps }, steps: ev.steps, result: { output: '', ok: true, decision: '' } });
       break;
     }
     case 'memory_lookup': {

@@ -18,12 +18,14 @@ const MODEL: &str = "ollama/qwen3:8b";
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn settings() -> AppSettings {
-    AppSettings { backend: "llamacpp".into(), llama_server: std::env::var("KESTREL_LLAMA_SERVER").unwrap_or_default(), ..Default::default() }
+    let mut s = AppSettings { backend: "llamacpp".into(), llama_server: std::env::var("KESTREL_LLAMA_SERVER").unwrap_or_default(), ..Default::default() };
+    s.harness.default_mode = "plain".into(); // the bare model: these test the backend and safeguards
+    s
 }
 
 fn available() -> bool {
     let s = settings();
-    if backend::server_binary(&s).is_err() {
+    if kestrel_core::llamacpp::find_server(&s.llama_server).is_none() {
         eprintln!("SKIPPED: no llama-server found");
         return false;
     }
@@ -171,7 +173,8 @@ async fn fit_dry_run_matches_real_load() {
         return;
     }
     let s = settings();
-    let bin = backend::server_binary(&s).unwrap();
+    let sel = backend::selection(&s).await.unwrap();
+    let bin = sel.runtime.server.clone();
     let Some(tool) = kestrel_core::llamacpp::find_fit_tool(&bin) else {
         eprintln!("SKIPPED: no llama-fit-params next to {}", bin.display());
         return;
@@ -181,7 +184,7 @@ async fn fit_dry_run_matches_real_load() {
     for (id, ctx) in [(MODEL, None), (MODEL, Some(16384)), ("ollama/gpt-oss:20b", None)] {
         let Ok(m) = backend::find_model(&s, id) else { continue };
         let ms = ModelSettings { num_ctx: ctx, ..Default::default() };
-        let spec = backend::load_spec(&s, &ms, &m);
+        let spec = backend::with_selection(backend::load_spec(&s, &ms, &m), &sel);
         let plan = kestrel_core::llamacpp::fit_plan(&tool, &spec).await.unwrap();
         let mgr = kestrel_core::llamacpp::Manager::new();
         let server = mgr.ensure(&bin, id, &spec, 1).await.unwrap();

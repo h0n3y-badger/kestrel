@@ -139,6 +139,9 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<Value>,
     pub stream: bool,
+    /// llama.cpp only ("none" = tools stay in the prompt, but no call is parsed).
+    #[serde(skip)]
+    pub tool_choice: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

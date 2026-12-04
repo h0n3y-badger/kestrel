@@ -114,6 +114,13 @@ pub struct LoadSpec {
     pub chat_template: Option<String>,
     /// Extra arguments, passed as-is after Kestrel's own.
     pub extra_args: Vec<String>,
+    /// `--device` (from the runtime/compute choice; "none" = CPU only).
+    pub device: Option<String>,
+    /// Directory to start in (Ollama's per-backend folders); None = auto.
+    pub workdir: Option<PathBuf>,
+    /// Extra environment (hides GPU backends that weren't chosen, so they don't
+    /// even create a context: `CUDA_VISIBLE_DEVICES=""`).
+    pub env: Vec<(String, String)>,
 }
 
 /// Bundled chat templates for architectures whose GGUFs often lack one.
@@ -161,6 +168,9 @@ impl LoadSpec {
         if let Some(t) = self.kv_type.as_deref().filter(|t| !t.is_empty() && *t != "f16") {
             push("-ctk", t.into());
             push("-ctv", t.into());
+        }
+        if let Some(d) = self.device.as_deref().filter(|d| !d.is_empty()) {
+            push("--device", d.into());
         }
         push("-fa", self.flash_attn.clone().unwrap_or_else(|| "auto".into()));
         // One slot: each extra slot is another full KV cache (Jan #9183).
@@ -298,7 +308,8 @@ pub async fn fit_plan(fit_tool: &Path, spec: &LoadSpec) -> Result<FitPlan> {
     let run = |args: Vec<String>| async move {
         let mut cmd = Command::new(fit_tool);
         cmd.args(&args).stdin(Stdio::null()).kill_on_drop(true);
-        if let Some(d) = backend_dir(fit_tool) {
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+        if let Some(d) = spec.workdir.clone().or_else(|| backend_dir(fit_tool)) {
             cmd.current_dir(d);
         }
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
@@ -348,6 +359,8 @@ pub struct ServerInfo {
 pub struct Server {
     pub id: String,
     pub spec: LoadSpec,
+    /// The llama-server binary it runs.
+    pub bin: PathBuf,
     child: tokio::sync::Mutex<Child>,
     pub pid: Option<u32>,
     socket: PathBuf,
@@ -534,10 +547,13 @@ pub fn openai_request(req: &ChatRequest) -> Value {
     if let Some(t) = &req.tools {
         b.insert("tools".into(), json!(t));
         b.insert("parallel_tool_calls".into(), json!(true));
+        if let Some(c) = &req.tool_choice {
+            b.insert("tool_choice".into(), json!(c));
+        }
     }
     for (k, v) in &req.options {
         let key = match k.as_str() {
-            "temperature" | "top_p" | "top_k" | "min_p" | "repeat_penalty" | "repeat_last_n" | "seed" => k.as_str(),
+            "temperature" | "top_p" | "top_k" | "min_p" | "repeat_penalty" | "repeat_last_n" | "presence_penalty" | "seed" => k.as_str(),
             "num_predict" => "max_tokens",
             _ => continue, // load options (num_ctx, num_gpu, ...) don't belong in a request
         };
@@ -565,6 +581,11 @@ fn openai_messages(msgs: &[Message]) -> Vec<Value> {
         match m.role.as_str() {
             "assistant" => {
                 let mut o = json!({"role": "assistant", "content": m.content});
+                // The engine only keeps thinking on the current reply's earlier
+                // rounds; the template decides how to render it (gpt-oss: `thinking`).
+                if let Some(t) = m.thinking.as_deref().filter(|t| !t.is_empty()) {
+                    o["reasoning_content"] = json!(t);
+                }
                 if let Some(tcs) = m.tool_calls.as_ref().filter(|t| !t.is_empty()) {
                     pending_ids.clear();
                     let calls: Vec<Value> = tcs
@@ -837,9 +858,10 @@ impl Manager {
                 cmd.env_remove(k);
             }
         }
-        if let Some(d) = backend_dir(bin) {
+        if let Some(d) = spec.workdir.clone().or_else(|| backend_dir(bin)) {
             cmd.current_dir(d);
         }
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
         if let Some(dir) = bin.parent() {
             // Ollama's copy finds its libggml next to it.
             let mut ld = dir.as_os_str().to_owned();
@@ -902,6 +924,7 @@ impl Manager {
         let server = Arc::new(Server {
             id: id.to_string(),
             spec: spec.clone(),
+            bin: bin.to_path_buf(),
             pid: child.id(),
             child: tokio::sync::Mutex::new(child),
             socket,
@@ -931,6 +954,11 @@ impl Manager {
         if let Some(s) = s {
             s.kill().await;
         }
+    }
+
+    /// Models running on a binary inside `dir` (or on that binary).
+    pub fn loaded_on(&self, dir: &Path) -> Vec<String> {
+        self.servers.lock().unwrap().values().filter(|s| s.bin.starts_with(dir)).map(|s| s.id.clone()).collect()
     }
 
     pub async fn unload_all(&self) {
@@ -1058,13 +1086,19 @@ mod tests {
             Message::new("user", "hi"),
             Message {
                 role: "assistant".into(),
+                thinking: Some("need x".into()),
                 tool_calls: Some(vec![ToolCall { id: None, function: ToolCallFunction { name: "x".into(), arguments: json!({"a": 1}) } }]),
                 ..Default::default()
             },
             Message::new("tool", "result"),
         ];
-        let req = ChatRequest { model: "m".into(), messages: msgs, tools: None, think: Some(json!(false)), options: opts, keep_alive: None, stream: true };
+        let req = ChatRequest { model: "m".into(), messages: msgs, tools: None, think: Some(json!(false)), options: opts, keep_alive: None, stream: true, tool_choice: None };
         let b = openai_request(&req);
+        assert_eq!(b["messages"][1]["reasoning_content"], "need x");
+        assert!(b["messages"][0].get("reasoning_content").is_none());
+        assert!(b.get("tool_choice").is_none());
+        let req2 = ChatRequest { tools: Some(vec![json!({})]), tool_choice: Some("none".into()), ..req.clone() };
+        assert_eq!(openai_request(&req2)["tool_choice"], "none");
         assert_eq!(b["temperature"], 0.5);
         assert_eq!(b["max_tokens"], 100);
         assert!(b.get("num_ctx").is_none());

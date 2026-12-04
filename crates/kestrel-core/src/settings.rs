@@ -17,7 +17,7 @@ use crate::guard::{Budgets, RepetitionConfig};
 use crate::sandbox::ShellConfig;
 use crate::tools::policy::PolicyConfig;
 
-pub const SAMPLING_KEYS: &[&str] = &["temperature", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n", "seed"];
+pub const SAMPLING_KEYS: &[&str] = &["temperature", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n", "presence_penalty", "seed"];
 
 /// Sampling values; `None` = inherit from the level below.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -35,6 +35,9 @@ pub struct Sampling {
     pub repeat_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_last_n: Option<i64>,
+    /// Qwen3 GGUF cards recommend 1.5 for quantized models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     /// Thinking mode: true/false or "low"/"medium"/"high" (model-dependent).
@@ -158,6 +161,8 @@ pub struct ChatTools {
     pub notes_write: Option<bool>,
     pub web: Option<bool>,
     pub shell: Option<bool>,
+    /// update_plan + calculate.
+    pub core: Option<bool>,
     pub mcp: std::collections::BTreeMap<String, bool>,
 }
 
@@ -179,6 +184,23 @@ impl ChatTools {
         set(&mut s.tools_notes_write, self.notes_write);
         set(&mut s.tools_web, self.web);
         set(&mut s.shell.enabled, self.shell);
+        set(&mut s.tools_core, self.core);
+    }
+
+    /// `self` with `over`'s explicit switches on top (mode defaults ← chat switches).
+    pub fn layered(&self, over: &ChatTools) -> ChatTools {
+        let mut mcp = self.mcp.clone();
+        mcp.extend(over.mcp.iter().map(|(k, v)| (k.clone(), *v)));
+        ChatTools {
+            fs_read: over.fs_read.or(self.fs_read),
+            fs_write: over.fs_write.or(self.fs_write),
+            memory: over.memory.or(self.memory),
+            notes_write: over.notes_write.or(self.notes_write),
+            web: over.web.or(self.web),
+            shell: over.shell.or(self.shell),
+            core: over.core.or(self.core),
+            mcp,
+        }
     }
 
     /// Is an MCP server's toolset offered in this chat (given it's enabled app-wide)?
@@ -192,12 +214,13 @@ impl ChatTools {
 /// tools from memory or from earlier in the conversation.
 pub fn tool_allowed(s: &AppSettings, chat: &ChatTools, name: &str) -> bool {
     match name {
-        "list_dir" | "read_file" | "search_files" => s.tools_fs_read,
-        "write_file" => s.tools_fs_write,
-        "search_memory" | "read_note" => s.tools_memory,
-        "create_note" | "update_note" => s.tools_notes_write,
+        "list_dir" | "read_file" | "search_files" | "find_files" => s.tools_fs_read,
+        "write_file" | "edit_file" => s.tools_fs_write,
+        "search_memory" | "read_note" | "list_notes" => s.tools_memory,
+        "create_note" | "update_note" | "append_note" => s.tools_notes_write,
         "web_search" | "web_fetch" | "fetch_url" => s.tools_web,
         "run_shell" => s.shell.enabled,
+        "update_plan" | "calculate" => s.tools_core,
         other => match other.split_once("__") {
             Some((server, _)) => chat.mcp_on(server) && s.mcp_servers.iter().any(|m| m.enabled && m.name == server),
             None => true, // unknown names fail later with "unknown tool"
@@ -211,8 +234,14 @@ pub fn tool_allowed(s: &AppSettings, chat: &ChatTools, name: &str) -> bool {
 pub struct AppSettings {
     /// "llamacpp" (default) or "ollama".
     pub backend: String,
-    /// llama-server binary ("" = find one).
+    /// llama-server binary ("" = find one); a custom path wins over found runtimes.
     pub llama_server: String,
+    /// Runtime id from `runtime::list` ("" = auto).
+    pub runtime: String,
+    /// Compute backend: "auto", "cuda", "vulkan", "rocm", "sycl", "openvino", "cpu" or "custom" (= `devices`).
+    pub compute: String,
+    /// Device names for "custom" (`CUDA0`, `Vulkan1`, ...).
+    pub devices: Vec<String>,
     /// Where downloads go ("" = ~/.local/share/kestrel/models).
     pub models_dir: String,
     /// Also offer models from the Ollama store (used in place, read-only).
@@ -242,6 +271,10 @@ pub struct AppSettings {
     pub tools_fs_write: bool,
     pub tools_memory: bool,
     pub tools_notes_write: bool,
+    /// update_plan (a visible checklist) and calculate (exact arithmetic).
+    pub tools_core: bool,
+    /// System prompt assembly, modes and context management.
+    pub harness: crate::harness::HarnessConfig,
     /// Web search and page reading (kestrel-search, in-process).
     pub tools_web: bool,
     pub web: kestrel_search::Config,
@@ -264,6 +297,9 @@ impl Default for AppSettings {
         Self {
             backend: crate::backend::LLAMACPP.into(),
             llama_server: String::new(),
+            runtime: String::new(),
+            compute: "auto".into(),
+            devices: Vec::new(),
             models_dir: String::new(),
             use_ollama_store: true,
             ollama_store: String::new(),
@@ -282,6 +318,8 @@ impl Default for AppSettings {
             tools_fs_write: true,
             tools_memory: true,
             tools_notes_write: true,
+            tools_core: true,
+            harness: Default::default(),
             tools_web: true,
             web: kestrel_search::Config::default(),
             web_fetch_approval: "unlisted".into(),

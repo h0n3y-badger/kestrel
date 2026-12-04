@@ -3,7 +3,7 @@
 //! Everything found here is pulled through Ollama's own `/api/pull`, which already
 //! downloads 16 ranged parts in parallel and resumes, including `hf.co/...` names.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -153,6 +153,8 @@ pub async fn search_hf(query: &str) -> Result<Vec<HfRepo>> {
         #[serde(default)]
         tags: Vec<String>,
     }
+    // Always anonymous: searches aren't tied to the HF account (so private repos
+    // don't show up here; their quants can still be listed by repo name).
     let ms: Vec<M> = http()
         .get("https://huggingface.co/api/models")
         .query(&[("search", query), ("filter", "gguf"), ("sort", "downloads"), ("limit", "40")])
@@ -212,15 +214,9 @@ pub async fn hf_quants(repo: &str) -> Result<HfQuants> {
     struct Lfs {
         size: u64,
     }
-    let files: Vec<F> = http()
-        .get(format!("https://huggingface.co/api/models/{repo}/tree/main"))
-        .query(&[("recursive", "true")])
-        .send()
-        .await?
-        .error_for_status()
-        .context("repo not found")?
-        .json()
-        .await?;
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
+    let resp = crate::hf_auth::send(&url, || http().get(&url).query(&[("recursive", "true")])).await?;
+    let files: Vec<F> = crate::hf_auth::check(resp, repo)?.json().await?;
     let files: Vec<(String, u64)> =
         files.into_iter().filter(|f| f.kind == "file").map(|f| (f.path, f.lfs.map(|l| l.size).unwrap_or(f.size))).collect();
     Ok(group_quants(repo, &files))

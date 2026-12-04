@@ -4,10 +4,13 @@
   import { app, refreshSettings, refreshModels, toast } from '../lib/state.svelte.js';
   import WebSettings from './WebSettings.svelte';
   import McpSettings from './McpSettings.svelte';
+  import HarnessSettings from './HarnessSettings.svelte';
+  import HfTokenCard from './HfTokenCard.svelte';
+  import RuntimeSettings from './RuntimeSettings.svelte';
 
   import Icon from '../lib/Icon.svelte';
 
-  const TABS = [['general', 'General', 'settings'], ['web', 'Web search', 'globe'], ['mcp', 'MCP servers', 'plug']];
+  const TABS = [['general', 'General', 'settings'], ['harness', 'Harness', 'layers'], ['web', 'Web search', 'globe'], ['mcp', 'MCP servers', 'plug']];
 
   let s = $state(null);
   let saved = $state('');
@@ -33,6 +36,12 @@
     } catch (e) {
       toast(String(e));
     }
+  }
+
+  /** The backend already saved `patch` (e.g. removing the selected runtime): apply it without making the page dirty. */
+  function externallySaved(patch) {
+    Object.assign(s, patch);
+    saved = JSON.stringify(Object.assign(JSON.parse(saved), patch));
   }
 
   async function resetDeny() {
@@ -68,6 +77,8 @@
         <WebSettings {s} />
       {:else if app.settingsTab === 'mcp'}
         <McpSettings {s} />
+      {:else if app.settingsTab === 'harness'}
+        <HarnessSettings {s} />
       {:else}
 
       <div class="card pad col">
@@ -81,8 +92,8 @@
           <label>VRAM to keep free (MiB) <input type="number" min="0" step="128" bind:value={s.vram_headroom_mib} /></label>
         </div>
         {#if s.backend !== 'ollama'}
-          <div class="grid2">
-            <label>llama-server binary <input class="mono" bind:value={s.llama_server} placeholder="auto: {app.backend?.server ?? 'not found'}" /></label>
+          <div class="sub"><RuntimeSettings {s} onremoved={externallySaved} /></div>
+          <div class="grid2 sub">
             <label>Download models to <input class="mono" bind:value={s.models_dir} placeholder={app.backend?.models_dir ?? ''} /></label>
             <label>Models loaded at once <input type="number" min="1" max="8" bind:value={s.max_loaded_models} /></label>
             <label>Auto context: never below (tokens) <input type="number" min="512" step="1024" bind:value={s.fit_ctx_min} /></label>
@@ -97,17 +108,6 @@
             <label class="chk"><input type="checkbox" bind:checked={s.spec_ngram} /> n-gram speculative decoding by default (lossless)</label>
             <label class="chk"><input type="checkbox" bind:checked={s.use_ollama_store} /> Also use models from Ollama's store (in place, no copy)</label>
           </div>
-          {#if app.backend}
-            <div class="faint small status">
-              {#if app.backend.server}
-                llama-server {app.backend.version || ''}: <code>{app.backend.server}</code>{#if app.backend.gpu_libs} · GPU backend from <code>{app.backend.gpu_libs}</code>{/if}<br />
-                Memory preview: {app.backend.fit_tool ? `llama.cpp's own dry run (${app.backend.fit_tool})` : "Kestrel's estimate (no llama-fit-params next to the server)"}<br />
-              {:else}
-                <span class="tag bad">No llama-server found.</span> Set its path above; see docs/llamacpp.md.<br />
-              {/if}
-              {#if app.backend.ollama_store}Ollama store: <code>{app.backend.ollama_store}</code>{/if}
-            </div>
-          {/if}
         {:else}
           <div class="grid2">
             <label>Ollama server <input bind:value={s.ollama_host} /></label>
@@ -116,6 +116,8 @@
         {/if}
         <div class="faint small">The headroom covers the desktop and is llama.cpp's fit margin.</div>
       </div>
+
+      <HfTokenCard ollama={s.backend === 'ollama'} />
 
       <div class="card pad col">
         <div class="section-title">Model tools (offered only to models with tool support)</div>
@@ -126,7 +128,9 @@
           <label class="chk"><input type="checkbox" bind:checked={s.tools_fs_write} /> Write files (asks each time, allowlist only)</label>
           <label class="chk"><input type="checkbox" bind:checked={s.shell.enabled} /> Shell commands (asks each time, sandboxed)</label>
           <label class="chk"><input type="checkbox" bind:checked={s.tools_web} /> Web search and page reading (<a href="#web" onclick={(e) => { e.preventDefault(); app.settingsTab = 'web'; }}>settings</a>)</label>
+          {#if s.tools_core !== undefined}<label class="chk"><input type="checkbox" bind:checked={s.tools_core} /> Planning and calculator (update_plan, calculate)</label>{/if}
         </div>
+        {#if s.harness}<span class="faint small">These are the defaults. Each mode can turn groups on or off for its chats (<a href="#harness" onclick={(e) => { e.preventDefault(); app.settingsTab = 'harness'; }}>Harness</a>), and each chat can too (Tools button).</span>{/if}
 
         <div class="sub col">
           <b>Write allowlist</b>
@@ -219,6 +223,4 @@
   .seg button { border: none; border-radius: 0; background: var(--bg); }
   .seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
   .tabs { align-self: flex-start; }
-  .status { line-height: 1.9; }
-  .status code { padding: 1px 5px; }
 </style>

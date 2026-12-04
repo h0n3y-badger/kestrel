@@ -2,7 +2,9 @@
   // Chat screen, Open WebUI layout: model picker + model buttons in the navbar,
   // assistant turns with an avatar and per-answer actions, user messages as
   // right-hand bubbles, and a rounded composer (centred while the chat is empty).
-  // Preset, system prompt and sampling live in the Controls panel on the right.
+  // Preset, system prompt, workspace and sampling live in the Controls panel on
+  // the right; mode, tools, workspace chip, thinking and the context meter are
+  // separate buttons in the composer.
   import { onMount, tick, untrack } from 'svelte';
   import { api, listen } from '../lib/api.js';
   import { app, refreshModels, toast, isLlama, savePref } from '../lib/state.svelte.js';
@@ -10,13 +12,19 @@
   import { itemsFromMessages, applyEvent } from '../lib/transcript.js';
   import { renderMarkdown } from '../lib/markdown.js';
   import { inherited } from '../lib/overrides.js';
-  import { gb } from '../lib/format.js';
+  import { effectiveMode } from '../lib/harness.js';
+  import { gb, when } from '../lib/format.js';
   import Icon from '../lib/Icon.svelte';
+  import Modal from '../lib/Modal.svelte';
   import ModelPicker from '../lib/ModelPicker.svelte';
   import ThinkingPanel from '../lib/ThinkingPanel.svelte';
   import ToolCard from '../lib/ToolCard.svelte';
+  import PlanCard from '../lib/PlanCard.svelte';
+  import ContextMeter from '../lib/ContextMeter.svelte';
   import ControlsPanel from './ControlsPanel.svelte';
   import ToolsMenu from './ToolsMenu.svelte';
+  import ModeMenu from './ModeMenu.svelte';
+  import WorkspaceChip from './WorkspaceChip.svelte';
   import ModelSettingsDialog from './ModelSettingsDialog.svelte';
 
   let current = $state(null); // ChatView from the backend, or a draft (chat.id null)
@@ -36,6 +44,10 @@
   let composer = $state();
   let stickToBottom = true;
   let seenNonce = -1;
+  // Context fill: {used, limit, elided} from chat_context and live `context` events.
+  let ctxInfo = $state(null);
+  let compacting = $state(false);
+  let showSummary = $state(false);
 
   let isDraft = $derived(current != null && current.chat.id == null);
   let modelLoaded = $derived(current ? app.running.find((r) => r.name === current.chat.model) : null);
@@ -47,7 +59,18 @@
   let chatModels = $derived(app.models.filter((m) => !m.name.includes('embed')));
   let modelShort = $derived(current?.chat.model.split('/').pop() ?? '');
   let blank = $derived(!!current && !stored.length && !live.length && !running);
-  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => k !== 'tools' && k !== 'think').length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
+  // Things set in the Controls panel (mode, tools and think have their own buttons).
+  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => !['tools', 'think', 'mode'].includes(k)).length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
+  let mode = $derived(current ? effectiveMode(current.chat, app.settings, app.modes) : null);
+
+  // Context meter: live/chat_context numbers; else the last reply's stats.
+  let lastStats = $derived(stored.findLast((i) => i.stats?.ctx_limit)?.stats);
+  let meter = $derived.by(() => {
+    if (ctxInfo && ctxInfo.limit > 0) return ctxInfo;
+    if (lastStats) return { used: lastStats.ctx_used ?? 0, limit: lastStats.ctx_limit, elided: ctxInfo?.elided ?? 0 };
+    return ctxInfo;
+  });
+  let canCompact = $derived(!running && !compacting && !isDraft && stored.some((i) => i.kind === 'user'));
 
   // Stored + live items as turns: a user message, or everything the assistant did until the next one.
   let turns = $derived.by(() => {
@@ -62,6 +85,18 @@
       }
     }
     return out;
+  });
+
+  // The compaction divider goes after the last turn holding a summarised message.
+  let compactAfter = $derived.by(() => {
+    const upto = current?.compaction?.upto_message_id;
+    if (upto == null) return -1;
+    let at = -1;
+    turns.forEach((t, ti) => {
+      const ids = t.user ? [t.user.id] : t.items.map((i) => i.msgId ?? i.id);
+      if (ids.some((id) => id > 0 && id <= upto)) at = ti;
+    });
+    return at;
   });
 
   let ctx = $derived({ chat: current?.chat, presets, modelSettings: current?.model_settings, modelInfo });
@@ -104,6 +139,51 @@
     live = [];
     editing = null;
     status = '';
+    ctxInfo = null;
+    showSummary = false;
+  }
+
+  async function refreshContext() {
+    const id = current?.chat.id;
+    if (id == null) return;
+    try {
+      const c = await api.chatContext(id);
+      if (current?.chat.id !== id) return;
+      ctxInfo = { used: c.used ?? 0, limit: c.limit ?? 0, elided: ctxInfo?.elided ?? 0 };
+      if (c.compaction !== undefined) current.compaction = c.compaction;
+    } catch {
+      // Older core without chat_context: the meter falls back to the last reply's stats.
+    }
+  }
+
+  async function compact() {
+    const id = current.chat.id;
+    compacting = true;
+    try {
+      const info = await api.compactChat(id);
+      if (current?.chat.id !== id) return;
+      current = await api.chat(id);
+      await refreshContext();
+      toast(`Summarized ${info?.messages_covered ?? 'earlier'} messages for the model.`);
+    } catch (e) {
+      toast(`Couldn't compact: ${String(e).split('\n')[0]}`);
+    } finally {
+      compacting = false;
+    }
+  }
+
+  async function undoCompaction() {
+    const id = current.chat.id;
+    try {
+      await api.clearCompaction(id);
+      if (current?.chat.id !== id) return;
+      current = await api.chat(id);
+      showSummary = false;
+      await refreshContext();
+      toast('The model sees the full conversation again.');
+    } catch (e) {
+      toast(String(e));
+    }
   }
 
   function startDraft() {
@@ -137,27 +217,17 @@
     }
     running = current.running;
     afterModelChange(current.chat.model);
+    refreshContext();
     await tick();
     scrollDown(true);
   }
 
+  // Opening a chat, starting a draft or picking a model never loads it: that
+  // happens on the first send, or with the Load button in the header.
   async function afterModelChange(model) {
     modelInfo = null;
     modelInfo = await api.modelInfo(model).catch(() => null);
     checkVram();
-    preload(model);
-  }
-
-  async function preload(model) {
-    if (app.running.some((r) => r.name === model)) return;
-    loadingModel = model;
-    try {
-      await api.preloadModel(model);
-    } catch (e) {
-      toast(`Couldn't load ${model}: ${e}`);
-    } finally {
-      loadingModel = '';
-    }
   }
 
   async function checkVram() {
@@ -197,8 +267,11 @@
   }
 
   async function setOverrides(o) {
+    const promptChanged = (o.mode ?? null) !== (current.chat.overrides?.mode ?? null) || (o.workspace ?? null) !== (current.chat.overrides?.workspace ?? null);
     current.chat.overrides = o;
     await saveChat();
+    // Mode and workspace change the system prompt, so the context use too.
+    if (promptChanged && !isDraft) refreshContext();
   }
 
   async function saveSystem(text) {
@@ -233,7 +306,7 @@
 
   async function send() {
     const text = input.trim();
-    if (!text || running || !current) return;
+    if (!text || running || compacting || !current) return;
     if (isDraft) {
       try {
         await materialize();
@@ -380,12 +453,19 @@
     const subs = [
       listen('turn', async (e) => {
         if (current?.chat.id == null || e.payload.chat_id !== current.chat.id) return;
-        const ev = e.payload.event;
+        let ev = e.payload.event;
         if (ev.type === 'status') {
           status = ev.message;
           return;
         }
         status = '';
+        if (ev.type === 'context') {
+          // Start of every round: how full the context is after fitting. `elided` counts
+          // tool results dropped this round; `compacted` = auto-compacted this round.
+          ctxInfo = { used: ev.used ?? 0, limit: ev.limit ?? 0, elided: (ctxInfo?.elided ?? 0) + (Number(ev.elided) || 0) };
+          if (!ev.compacted) return;
+          ev = { type: 'notice', message: 'The conversation outgrew the context: earlier messages are now summarized for the model.' };
+        }
         // Fast models send hundreds of events a second: apply them in batches, one
         // render and one scroll (layout) per batch instead of per token.
         pending.push(ev);
@@ -399,6 +479,7 @@
         running = false;
         status = '';
         live = keep;
+        refreshContext();
         loadChats();
         refreshModels();
       }),
@@ -426,7 +507,7 @@
         {/if}
         <div class="grow"></div>
         <button class="icon" onclick={() => (showModelSettings = true)} aria-label="Model settings" title="Model settings: context, GPU layers, KV cache for {current.chat.model}"><Icon name="cpu" /></button>
-        <button class="icon badged" class:on={app.controls} onclick={toggleControls} aria-label="Controls" aria-pressed={app.controls} title="Controls: preset, system prompt, sampling">
+        <button class="icon badged" class:on={app.controls} onclick={toggleControls} aria-label="Controls" aria-pressed={app.controls} title="Controls: system prompt, preset, workspace, sampling">
           <Icon name="sliders" />{#if overrideCount}<span class="badge">{overrideCount}</span>{/if}
         </button>
         {#if !isDraft}<button class="icon" onclick={() => askDelete([current.chat.id])} disabled={running} aria-label="Delete chat" title="Delete chat"><Icon name="trash" /></button>{/if}
@@ -469,6 +550,7 @@
                 </div>
               {:else}
                 {@const lastTurn = ti === turns.length - 1}
+                {@const lastPlan = t.items.findLastIndex((x) => x.kind === 'tool' && x.name === 'update_plan')}
                 <div class="turn">
                   {@render avatar()}
                   <div class="tbody">
@@ -479,6 +561,8 @@
                         <ThinkingPanel item={it} hiddenByDefault={hideThinking} />
                       {:else if it.kind === 'answer'}
                         <div class="msg answer md">{@html renderMarkdown(it.text)}</div>
+                      {:else if it.kind === 'tool' && it.name === 'update_plan'}
+                        <PlanCard item={it} latest={i === lastPlan} />
                       {:else if it.kind === 'tool'}
                         <ToolCard item={it} />
                       {:else if it.kind === 'stop'}
@@ -497,6 +581,16 @@
                       {/if}
                     {/each}
                   </div>
+                </div>
+              {/if}
+              {#if ti === compactAfter}
+                <div class="compacted row" role="separator">
+                  <span class="line"></span>
+                  <Icon name="compact" size={13} />
+                  <span>Earlier messages are summarized for the model</span>
+                  <button class="ghost small" onclick={() => (showSummary = true)}>View summary</button>
+                  <button class="ghost small" onclick={undoCompaction} disabled={running || compacting} title="Send the full conversation again (if it fits)">Undo</button>
+                  <span class="line"></span>
                 </div>
               {/if}
             {/each}
@@ -521,7 +615,9 @@
         <div class="composer">
           <textarea bind:this={composer} rows="1" placeholder="Message {modelShort}" bind:value={input} onkeydown={keydown}></textarea>
           <div class="bar row">
-            <ToolsMenu chat={current.chat} {modelInfo} onoverrides={setOverrides} />
+            <ModeMenu chat={current.chat} onoverrides={setOverrides} />
+            <ToolsMenu chat={current.chat} {mode} {modelInfo} onoverrides={setOverrides} />
+            <WorkspaceChip chat={current.chat} {mode} onoverrides={setOverrides} />
             {#if thinkValues}
               <div class="think row" title="Thinking for this chat">
                 <span class="lbl">Think</span>
@@ -535,10 +631,13 @@
             {/if}
             {#if thinkingNow && isLlama()}<button class="pill" onclick={answerNow} title="End the thinking and let the model answer now"><Icon name="fast" size={13} />Answer now</button>{/if}
             <div class="grow"></div>
+            {#if !isDraft && meter}
+              <ContextMeter used={meter.used} limit={meter.limit} elided={meter.elided} compaction={current.compaction} {compacting} {canCompact} oncompact={compact} onviewsummary={() => (showSummary = true)} onundo={undoCompaction} />
+            {/if}
             {#if running}
               <button class="send stop" onclick={stop} aria-label="Stop" title="Stop (Esc)"><Icon name="stop" size={14} stroke={2.4} /></button>
             {:else}
-              <button class="send" onclick={send} disabled={!input.trim()} aria-label="Send" title="Send (Enter)"><Icon name="arrowUp" size={18} stroke={2.2} /></button>
+              <button class="send" onclick={send} disabled={!input.trim() || compacting} aria-label="Send" title={compacting ? 'Wait for the summary' : 'Send (Enter)'}><Icon name="arrowUp" size={18} stroke={2.2} /></button>
             {/if}
           </div>
         </div>
@@ -570,6 +669,17 @@
 
 {#if showModelSettings && current}
   <ModelSettingsDialog model={current.chat.model} {modelInfo} {running} onclose={() => ((showModelSettings = false), checkVram())} />
+{/if}
+
+{#if showSummary && current?.compaction}
+  <Modal title="Summary of earlier messages" wide onclose={() => (showSummary = false)}>
+    <p class="faint small sumnote">The model sees this instead of the first {current.compaction.messages_covered} messages{current.compaction.created_at ? ` (written ${when(current.compaction.created_at)})` : ''}. The transcript keeps them all.</p>
+    <div class="md">{@html renderMarkdown(current.compaction.summary)}</div>
+    {#snippet actions()}
+      <button class="ghost" onclick={undoCompaction} disabled={running || compacting}>Undo compaction</button>
+      <button onclick={() => (showSummary = false)}>Close</button>
+    {/snippet}
+  </Modal>
 {/if}
 
 <style>
@@ -643,7 +753,14 @@
   }
   .composer:focus-within { border-color: var(--line-3); }
   .composer textarea { width: 100%; resize: none; background: none; border: none; padding: 6px 2px; max-height: 260px; line-height: 1.5; font-size: 14.5px; }
-  .bar { gap: 6px; padding-top: 4px; }
+  .bar { gap: 6px; padding-top: 4px; flex-wrap: wrap; row-gap: 6px; }
+
+  /* compaction divider */
+  .compacted { gap: 8px; margin: 18px 0 8px; color: var(--text-3); font-size: 12px; }
+  .compacted .line { flex: 1; height: 1px; background: var(--line-2); }
+  .compacted :global(.ic) { color: var(--info); }
+  .compacted button { color: var(--interactive-text); }
+  .sumnote { margin: 0 0 10px; }
   .think { gap: 6px; color: var(--text-3); margin-left: 4px; }
   .think .lbl { font-size: 12.5px; }
   .seg { display: flex; border: 1px solid var(--line-2); border-radius: var(--radius-pill); overflow: hidden; }

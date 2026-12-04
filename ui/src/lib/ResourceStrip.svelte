@@ -32,7 +32,7 @@
     {#if app.ollamaDown}
       <span class="tag bad">Ollama unreachable</span>
     {:else if isLlama() && app.backend && !app.backend.server}
-      <span class="tag bad" title="Set the llama-server path in Settings">no llama-server</span>
+      <span class="tag bad" title={app.backend.runtime_error || 'Install a runtime in Settings → General'}>no llama-server</span>
     {:else}
       {#each app.running as m (m.name)}
         {@const split = m.offloaded ? m.offloaded[0] < m.offloaded[1] : m.ram > m.vram && m.backend === 'ollama'}

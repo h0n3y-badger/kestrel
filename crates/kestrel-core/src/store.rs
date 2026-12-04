@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, chat_id INTEGER, model TEXT, tool TEXT NOT NULL,
     args TEXT NOT NULL, decision TEXT NOT NULL, ok INTEGER NOT NULL, result TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS compactions (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    upto_message_id INTEGER NOT NULL, summary TEXT NOT NULL, messages_covered INTEGER NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS compactions_chat ON compactions(chat_id, id);
 "#;
 
 fn now() -> String {
@@ -88,6 +93,19 @@ pub struct Note {
     pub author: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Pinned notes go into every chat's system prompt.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// The model-written summary that stands in for a chat's older messages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Compaction {
+    /// Messages with id <= this are replaced by the summary in the model's context.
+    pub upto_message_id: i64,
+    pub summary: String,
+    pub messages_covered: i64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,10 +151,29 @@ fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Chat> {
 }
 
 fn note_row(r: &rusqlite::Row) -> rusqlite::Result<Note> {
-    Ok(Note { id: r.get(0)?, title: r.get(1)?, body: r.get(2)?, author: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)? })
+    Ok(Note {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        body: r.get(2)?,
+        author: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+        pinned: r.get::<_, i64>(6)? != 0,
+    })
 }
 
 const CHAT_COLS: &str = "id, title, model, preset_id, overrides, system_prompt, created_at, updated_at";
+
+/// Schema changes for databases created by older versions.
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let has_pinned: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name='pinned'")?
+        .exists([])?;
+    if !has_pinned {
+        c.execute_batch("ALTER TABLE notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    Ok(())
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -145,12 +182,14 @@ impl Store {
         }
         let c = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         c.execute_batch(SCHEMA)?;
+        migrate(&c)?;
         Ok(Self { db: Mutex::new(c) })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let c = Connection::open_in_memory()?;
         c.execute_batch(SCHEMA)?;
+        migrate(&c)?;
         Ok(Self { db: Mutex::new(c) })
     }
 
@@ -340,7 +379,42 @@ impl Store {
 
     /// Remove a message and everything after it (edit / regenerate).
     pub fn truncate_chat_from(&self, chat_id: i64, message_id: i64) -> Result<()> {
-        self.with(|c| c.execute("DELETE FROM messages WHERE chat_id=?1 AND id>=?2", params![chat_id, message_id]))?;
+        self.with(|c| {
+            c.execute("DELETE FROM messages WHERE chat_id=?1 AND id>=?2", params![chat_id, message_id])?;
+            // A summary that covered a removed message no longer matches the chat.
+            c.execute("DELETE FROM compactions WHERE chat_id=?1 AND upto_message_id>=?2", params![chat_id, message_id])
+        })?;
+        Ok(())
+    }
+
+    // ---- compactions ----
+
+    /// The chat's current summary of older messages, if any.
+    pub fn compaction(&self, chat_id: i64) -> Result<Option<Compaction>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT upto_message_id, summary, messages_covered, created_at FROM compactions
+                 WHERE chat_id=?1 ORDER BY id DESC LIMIT 1",
+                [chat_id],
+                |r| Ok(Compaction { upto_message_id: r.get(0)?, summary: r.get(1)?, messages_covered: r.get(2)?, created_at: r.get(3)? }),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_compaction(&self, chat_id: i64, upto_message_id: i64, summary: &str, messages_covered: i64) -> Result<Compaction> {
+        let t = now();
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO compactions(chat_id, upto_message_id, summary, messages_covered, created_at) VALUES(?1,?2,?3,?4,?5)",
+                params![chat_id, upto_message_id, summary, messages_covered, t],
+            )
+        })?;
+        Ok(Compaction { upto_message_id, summary: summary.to_string(), messages_covered, created_at: t })
+    }
+
+    pub fn clear_compaction(&self, chat_id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM compactions WHERE chat_id=?1", [chat_id]))?;
         Ok(())
     }
 
@@ -348,14 +422,14 @@ impl Store {
 
     pub fn notes(&self) -> Result<Vec<Note>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id, title, body, author, created_at, updated_at FROM notes ORDER BY updated_at DESC")?;
+            let mut st = c.prepare("SELECT id, title, body, author, created_at, updated_at, pinned FROM notes ORDER BY pinned DESC, updated_at DESC")?;
             st.query_map([], note_row)?.collect()
         })
     }
 
     pub fn note(&self, id: i64) -> Result<Option<Note>> {
         self.with(|c| {
-            c.query_row("SELECT id, title, body, author, created_at, updated_at FROM notes WHERE id=?1", [id], note_row)
+            c.query_row("SELECT id, title, body, author, created_at, updated_at, pinned FROM notes WHERE id=?1", [id], note_row)
                 .optional()
         })
     }
@@ -375,6 +449,17 @@ impl Store {
         let n = self.with(|c| c.execute("UPDATE notes SET title=?2, body=?3, updated_at=?4 WHERE id=?1", params![id, title, body, now()]))?;
         anyhow::ensure!(n == 1, "no note with id {id}");
         Ok(())
+    }
+
+    pub fn set_note_pinned(&self, id: i64, pinned: bool) -> Result<()> {
+        // Not an edit: updated_at (and the embedding) stay as they are.
+        let n = self.with(|c| c.execute("UPDATE notes SET pinned=?2 WHERE id=?1", params![id, pinned as i64]))?;
+        anyhow::ensure!(n == 1, "no note with id {id}");
+        Ok(())
+    }
+
+    pub fn pinned_notes(&self) -> Result<Vec<Note>> {
+        Ok(self.notes()?.into_iter().filter(|n| n.pinned).collect())
     }
 
     pub fn delete_note(&self, id: i64) -> Result<()> {
@@ -438,7 +523,7 @@ impl Store {
     pub fn notes_needing_embedding(&self, model: &str) -> Result<Vec<Note>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT n.id, n.title, n.body, n.author, n.created_at, n.updated_at FROM notes n
+                "SELECT n.id, n.title, n.body, n.author, n.created_at, n.updated_at, n.pinned FROM notes n
                  LEFT JOIN note_embeddings e ON e.note_id=n.id AND e.model=?1
                  WHERE e.note_id IS NULL OR e.updated_at < n.updated_at",
             )?;

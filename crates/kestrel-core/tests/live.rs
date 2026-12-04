@@ -50,6 +50,7 @@ fn setup(sampling: Sampling) -> (Engine, Arc<Store>, i64) {
 fn setup_with(sampling: Sampling, tweak: impl FnOnce(&mut AppSettings)) -> (Engine, Arc<Store>, i64) {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let mut s = AppSettings { backend: "ollama".into(), ollama_host: host(), ..Default::default() };
+    s.harness.default_mode = "plain".into(); // the bare model: these test the safeguards
     tweak(&mut s);
     store.set_setting("app", &s).unwrap();
     let ms = ModelSettings { num_ctx: Some(8192), sampling, ..Default::default() };

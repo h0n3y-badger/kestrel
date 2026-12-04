@@ -14,6 +14,7 @@
     { key: 'top_k', label: 'Top K', min: 0, max: 200, step: 1, fmt: (v) => v },
     { key: 'min_p', label: 'Min P', min: 0, max: 0.5, step: 0.01, fmt: (v) => Number(v).toFixed(2) },
     { key: 'repeat_penalty', label: 'Repeat penalty', min: 0.8, max: 2, step: 0.01, fmt: (v) => Number(v).toFixed(2) },
+    { key: 'presence_penalty', label: 'Presence penalty', min: 0, max: 2, step: 0.05, fmt: (v) => Number(v).toFixed(2) },
   ];
 
   async function load() {

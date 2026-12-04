@@ -28,6 +28,22 @@ quick sampling dials with per-chat overrides over model defaults and named
 presets, prompt-cache reuse (~40 ms to first token on follow-ups), n-gram
 speculative decoding (lossless, up to 11× on code that repeats the prompt).
 
+**A harness built for small models.** Modes for chat, research, code and notes,
+each with its own prompt, a focused tool set and budgets (editable, or add your
+own; "plain" is the bare model). The system prompt is assembled from short,
+tested blocks (date, tool guidance for the tools actually offered, the mode,
+the chat's workspace and its `AGENTS.md`, pinned notes, your own prompt last)
+and stays byte-identical between replies so the prompt cache keeps hitting.
+Long chats are fitted into the context: big tool results are cut with a note
+on how to read on, old ones dropped, and older messages summarised by the model
+when needed, with a context meter and "Compact" in the composer. In the tool
+loop: read-only calls run in parallel, reasoning carries across the rounds of a
+reply, a tool-call cap ends in an answer instead of a cut-off, and calls a small
+model writes into its thinking or as text still run. Added tools: `edit_file`
+(exact replacements with whitespace- and line-number-tolerant matching),
+`find_files`, `calculate`, `update_plan` (a checklist in the chat),
+`list_notes`, `append_note`. A live eval runs real models through all of it.
+
 **Tools, with consent.** Read-only file access with an editable denylist
 (`~/.ssh`, `~/.config/age`, browser profiles, `.env` files, ...); writes only
 inside allowlisted folders, each approved in a dialog showing path and diff;
@@ -92,6 +108,7 @@ outside the allowlist being refused, and a shell that cannot reach the network.
 
 ## Docs
 
+- [docs/harness.md](docs/harness.md): modes, the assembled system prompt, context management, the tool loop, the live eval and its results.
 - [docs/llamacpp.md](docs/llamacpp.md): the llama.cpp backend, memory balancing, what was learned from Jan, measurements.
 - [docs/web-search.md](docs/web-search.md): kestrel-search (why not SearXNG, speed, safety), web_fetch, the captcha dialog, proxies, MCP servers, standalone use.
 - [docs/phase1-report.md](docs/phase1-report.md): which llama.cpp/Ollama settings actually change speed, measured.

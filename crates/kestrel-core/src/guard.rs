@@ -323,6 +323,15 @@ pub enum ToolCallVerdict {
 }
 
 impl ToolCallTracker {
+    /// An approved action ran (a file was written, a command ran): other calls
+    /// can now give different results, so they are no longer repeats. The
+    /// action itself still is: the same command again right after itself
+    /// changes nothing. The total still counts toward the cap.
+    pub fn changed_by(&mut self, name: &str, args: &serde_json::Value) {
+        self.seen.clear();
+        self.seen.insert(format!("{name}\u{0}{}", canonical_json(args)), 1);
+    }
+
     pub fn check(&mut self, name: &str, args: &serde_json::Value, cap: u32) -> ToolCallVerdict {
         self.total += 1;
         if cap > 0 && self.total > cap {

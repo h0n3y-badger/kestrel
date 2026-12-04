@@ -85,11 +85,24 @@ pub async fn download(
         std::fs::create_dir_all(d)?;
     }
     // Resolve redirects once (HF → CDN), so every chunk request goes straight there.
-    let mut req = http.get(&job.url).header("Range", "bytes=0-0");
-    for (k, v) in &job.headers {
-        req = req.header(k, v);
+    // Anonymous first; the HF token is added only if huggingface.co answers 401/403,
+    // reqwest drops it on the cross-host redirect, and CDN chunk requests never get it.
+    let probe = crate::hf_auth::send(&job.url, || {
+        let mut req = http.get(&job.url).header("Range", "bytes=0-0");
+        for (k, v) in &job.headers {
+            req = req.header(k, v);
+        }
+        req
+    })
+    .await?;
+    // Only huggingface.co's own answer is explained (a CDN 403 is something else).
+    if crate::hf_auth::is_hf_url(probe.url().as_str())
+        && let Some(repo) = hf_repo_of(&job.url)
+        && let Some(msg) = crate::hf_auth::explain(probe.status(), &repo)
+    {
+        bail!(msg);
     }
-    let probe = req.send().await?.error_for_status().with_context(|| format!("GET {}", job.url))?;
+    let probe = probe.error_for_status().with_context(|| format!("GET {}", job.url))?;
     let final_url = probe.url().to_string();
     let ranged = probe.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     drop(probe);
@@ -185,14 +198,20 @@ async fn fetch_range(
     cancel: &CancellationToken,
     ranged: bool,
 ) -> Result<()> {
-    let mut req = http.get(url);
-    if ranged {
-        req = req.header("Range", format!("bytes={}-{}", start, start + len - 1));
-    }
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let resp = req.send().await?.error_for_status()?;
+    // Normally the CDN URL (never a token); huggingface.co itself only if it served
+    // the file without redirecting, and then the token only after a 401/403.
+    let resp = crate::hf_auth::send(url, || {
+        let mut req = http.get(url);
+        if ranged {
+            req = req.header("Range", format!("bytes={}-{}", start, start + len - 1));
+        }
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req
+    })
+    .await?
+    .error_for_status()?;
     if ranged && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         bail!("server ignored the byte range");
     }
@@ -273,15 +292,9 @@ struct HfLfs {
 /// repo's vision projector, if it has one (the smallest-precision F16 one).
 pub async fn plan_hf(http: &reqwest::Client, models_dir: &Path, repo: &str, quant: &str) -> Result<Plan> {
     anyhow::ensure!(repo.split('/').count() == 2 && !repo.contains(".."), "repo must be org/name");
-    let files: Vec<HfFile> = http
-        .get(format!("https://huggingface.co/api/models/{repo}/tree/main"))
-        .query(&[("recursive", "true")])
-        .send()
-        .await?
-        .error_for_status()
-        .context("repo not found")?
-        .json()
-        .await?;
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
+    let resp = crate::hf_auth::send(&url, || http.get(&url).query(&[("recursive", "true")])).await?;
+    let files: Vec<HfFile> = crate::hf_auth::check(resp, repo)?.json().await?;
     let listing: Vec<(String, u64)> = files.iter().map(|f| (f.path.clone(), f.lfs.as_ref().map(|l| l.size).unwrap_or(f.size))).collect();
     let g = crate::hub::group_quants(repo, &listing);
     let q = g.quants.iter().find(|q| q.quant.eq_ignore_ascii_case(quant)).with_context(|| format!("{repo} has no {quant} file"))?;
@@ -309,6 +322,14 @@ pub async fn plan_hf(http: &reqwest::Client, models_dir: &Path, repo: &str, quan
     let stem = first.rsplit('/').next().unwrap().trim_end_matches(".gguf");
     let stem = regex::Regex::new(r"-\d{5}-of-\d{5}$").unwrap().replace(stem, "").into_owned();
     Ok(Plan { id: format!("{repo}/{stem}"), jobs, defaults: None })
+}
+
+/// `org/repo` from `https://huggingface.co/org/repo/resolve/...`.
+fn hf_repo_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let mut seg = u.path_segments()?;
+    let (org, name) = (seg.next()?, seg.next()?);
+    (!org.is_empty() && !name.is_empty()).then(|| format!("{org}/{name}"))
 }
 
 fn urlencode_path(p: &str) -> String {
@@ -449,5 +470,31 @@ mod tests {
         let e = download(&client(), &job, 2, &CancellationToken::new(), |_| {}).await.unwrap_err();
         assert!(e.to_string().contains("checksum mismatch"), "{e}");
         assert!(!job.dest.exists());
+    }
+}
+
+#[cfg(test)]
+mod hf_live {
+    /// Live: a gated repo without a token gives the actionable message, not a bare 401.
+    /// `cargo test -p kestrel-core --lib hf_live -- --ignored` (needs no HF token set).
+    #[tokio::test]
+    #[ignore]
+    async fn gated_repo_without_token_explains() {
+        if crate::hf_auth::token().is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let http = super::client();
+        let plan = super::plan_hf(&http, dir.path(), "Lord-H4D3ZS/qwen4-neon-abliterated", "Q2_K").await.unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let e = super::download(&http, &plan.jobs[0], 2, &cancel, |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("gated or private") && e.contains("Settings"), "{e}");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none() || !super::part_path(&plan.jobs[0].dest).exists());
+    }
+
+    #[test]
+    fn repo_of_url() {
+        assert_eq!(super::hf_repo_of("https://huggingface.co/a/b/resolve/main/x.gguf").as_deref(), Some("a/b"));
+        assert_eq!(super::hf_repo_of("https://huggingface.co/a").as_deref(), None);
     }
 }

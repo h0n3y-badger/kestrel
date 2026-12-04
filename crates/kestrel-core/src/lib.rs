@@ -3,17 +3,21 @@
 //! and system monitoring.
 
 pub mod backend;
+pub mod context;
 pub mod disk;
 pub mod downloads;
 pub mod engine;
 pub mod fetch;
 pub mod gguf;
 pub mod guard;
+pub mod hf_auth;
+pub mod harness;
 pub mod hub;
 pub mod library;
 pub mod llamacpp;
 pub mod mcp;
 pub mod ollama;
+pub mod runtime;
 pub mod sandbox;
 pub mod settings;
 pub mod store;
@@ -21,3 +25,6 @@ pub mod sysmon;
 pub mod tools;
 pub mod vram;
 pub mod web;
+
+/// Kestrel's data dir (set once at startup; self-tests use their own).
+pub use hf_auth::{data_dir, set_data_dir};

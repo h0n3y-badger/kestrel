@@ -53,6 +53,7 @@ pub const DEFAULT_DENY: &[&str] = &[
     "~/.config/discord",
     "~/.config/Signal",
     "~/.local/share/kestrel",
+    "~/.cache/huggingface",
     "**/id_rsa*",
     "**/id_ed25519*",
     "**/id_ecdsa*",
@@ -61,6 +62,12 @@ pub const DEFAULT_DENY: &[&str] = &[
     "/etc/gshadow",
     "/etc/doas.conf",
 ];
+
+/// Denied even when the user's list leaves them out (saved lists predate them):
+/// Kestrel's data dir (HF token, database) and the Hugging Face home (CLI token,
+/// stored_tokens). Directories, so the shell sandbox masks them with a tmpfs.
+/// The actual locations (XDG/HF env overrides) are added by `hf_auth::protected_paths`.
+pub const ALWAYS_DENY: &[&str] = &["~/.local/share/kestrel", "~/.cache/huggingface"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -145,7 +152,7 @@ impl Policy {
     pub fn with_home(cfg: &PolicyConfig, home: PathBuf) -> Result<Self> {
         let mut b = GlobSetBuilder::new();
         let mut deny_literals = Vec::new();
-        for pat in &cfg.read_deny {
+        for pat in cfg.read_deny.iter().map(String::as_str).chain(ALWAYS_DENY.iter().copied()) {
             let pat = pat.trim();
             if pat.is_empty() {
                 continue;
@@ -157,6 +164,14 @@ impl Policy {
             b.add(Glob::new(&expanded)?);
             b.add(Glob::new(&format!("{}/**", expanded.trim_end_matches('/')))?);
         }
+        // Real locations of the token stores (absolute; escaped, matched literally).
+        let protected = crate::hf_auth::protected_paths(&home);
+        for p in &protected {
+            let s = globset::escape(&p.to_string_lossy());
+            b.add(Glob::new(&s)?);
+            b.add(Glob::new(&format!("{}/**", s.trim_end_matches('/')))?);
+            deny_literals.push(p.clone());
+        }
         let mut write_allow = Vec::new();
         for d in &cfg.write_allow {
             let d = d.trim();
@@ -167,7 +182,15 @@ impl Policy {
             let p = expand_home(d, &home);
             write_allow.push(resolve(&p).unwrap_or(p));
         }
-        Ok(Self { home, deny_patterns: cfg.read_deny.clone(), deny: b.build()?, deny_literals, write_allow })
+        // Same order as the globs above (two per entry), for `denied_by`.
+        let deny_patterns = cfg
+            .read_deny
+            .iter()
+            .cloned()
+            .chain(ALWAYS_DENY.iter().map(|s| s.to_string()))
+            .chain(protected.iter().map(|p| p.display().to_string()))
+            .collect();
+        Ok(Self { home, deny_patterns, deny: b.build()?, deny_literals, write_allow })
     }
 
     pub fn home(&self) -> &Path {
@@ -225,6 +248,24 @@ impl Policy {
         }
         Ok(canon)
     }
+
+    /// Check a directory that files may be written in (a workspace): it must
+    /// exist, not be denied, and be an allowlisted directory or inside one.
+    /// Returns the canonical path.
+    pub fn check_write_dir(&self, raw: &str, cwd: &Path) -> Result<PathBuf> {
+        let canon = self.check_read(raw, cwd)?;
+        if !canon.is_dir() {
+            bail!("{} is not a directory", canon.display());
+        }
+        let inside = self.write_allow.iter().any(|dir| {
+            let dir = resolve(dir).unwrap_or_else(|_| dir.clone());
+            canon.starts_with(&dir)
+        });
+        if !inside {
+            bail!("{} is outside the write allowlist", canon.display());
+        }
+        Ok(canon)
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +278,27 @@ mod tests {
             write_allow: allow.iter().map(|s| s.to_string()).collect(),
         };
         Policy::with_home(&cfg, home.to_path_buf()).unwrap()
+    }
+
+    #[test]
+    fn hf_tokens_denied_even_with_an_empty_list() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(h.join(".cache/huggingface")).unwrap();
+        std::fs::create_dir_all(h.join(".local/share/kestrel")).unwrap();
+        std::fs::write(h.join(".cache/huggingface/token"), "hf_x").unwrap();
+        std::fs::write(h.join(".local/share/kestrel/hf_token"), "hf_x").unwrap();
+        let p = Policy::with_home(&PolicyConfig { read_deny: vec![], write_allow: vec![] }, h.to_path_buf()).unwrap();
+        assert!(p.check_read("~/.cache/huggingface/token", h).is_err());
+        assert!(p.check_read(".local/share/kestrel/hf_token", h).is_err());
+        assert!(p.check_read("~/.cache/huggingface/stored_tokens", h).is_err());
+        assert!(p.check_read(".local/share/kestrel/.hf_token.AbC123", h).is_err());
+        // Whole directories, so the shell sandbox masks them with a tmpfs.
+        assert!(p.deny_literals().iter().any(|l| l == &h.join(".cache/huggingface")));
+        assert!(p.deny_literals().iter().any(|l| l == &h.join(".local/share/kestrel")));
+        for real in crate::hf_auth::protected_paths(h) {
+            assert!(p.deny_literals().contains(&real), "{}", real.display());
+        }
     }
 
     #[test]
