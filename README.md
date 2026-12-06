@@ -64,9 +64,11 @@ approval); `search_memory` / `read_note` tools over SQLite FTS5 plus optional
 embeddings, with every lookup shown in the chat.
 
 **Runaway safeguards.** Streaming repetition detection ("stopped: repetition
-detected"), thinking and total token budgets (when the thinking budget runs out
-the model is told to answer instead of being cut off), tool-call caps and
-duplicate-call detection, a Stop button and a wall-clock limit.
+detected"), a thinking budget per thinking block and a total token budget per
+reply (when the thinking budget runs out the model is told to answer instead of
+being cut off), tool-call caps and duplicate-call detection, a Stop button and
+a wall-clock limit. Models that think well can get their own, larger limits (or
+none) in their settings.
 
 ## Build
 

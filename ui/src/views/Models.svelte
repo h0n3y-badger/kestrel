@@ -7,6 +7,7 @@
   import MemoryBar from '../lib/MemoryBar.svelte';
   import Dial from '../lib/Dial.svelte';
   import Presets from './Presets.svelte';
+  import ModelLimits from './ModelLimits.svelte';
 
   let selected = $state(null); // model name
   let info = $state(null);
@@ -62,6 +63,10 @@
     if (v === null || v === undefined || v === '') delete s[k];
     else s[k] = v;
     replan();
+  }
+
+  function setBudget(k, v) {
+    s.budgets = { ...(s.budgets ?? {}), [k]: v ?? null };
   }
 
   async function save() {
@@ -313,6 +318,11 @@
           </div>
           <label for="sys">System prompt (used when the chat and preset have none)</label>
           <textarea id="sys" rows="3" value={s.system_prompt ?? ''} oninput={(e) => (s.system_prompt = e.currentTarget.value || null)}></textarea>
+        </div>
+
+        <div class="card pad col">
+          <div class="section-title">Thinking and reply limits</div>
+          <ModelLimits budgets={s.budgets} set={setBudget} />
         </div>
 
         <div class="row end">

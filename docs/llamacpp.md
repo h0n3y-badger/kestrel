@@ -51,9 +51,11 @@ GPU / GPU+RAM / too big badge for every model.
 - **KV cache type** per model (f16 / q8_0 / q4_0) and an app default.
 - **n-gram speculative decoding** on by default (lossless; 1.6–10× on code
   edits), with the acceptance rate in the stats line.
-- **Thinking budget → answer now**: when the budget runs out, Kestrel ends the
-  thinking block through llama-server's reasoning control and the model
-  answers, instead of the reply being cut off. An **Answer now** button does the
+- **Thinking budget → answer now**: when the budget runs out (it counts per
+  thinking block; per model in Models → *Thinking and reply limits*, see
+  docs/harness.md → Budgets), Kestrel ends the thinking block through
+  llama-server's reasoning control and the model answers, instead of the reply
+  being cut off. An **Answer now** button does the
   same by hand. Falls back to stopping if the model keeps thinking.
 - **Prompt cache** reuse across turns (first token 39 ms on a follow-up).
 - Flash attention, batch / micro-batch, mlock, extra arguments, vision

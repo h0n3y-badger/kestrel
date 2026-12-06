@@ -164,6 +164,54 @@ const scenarios = {
 
   // Chat-screen controls: unload/load button, model settings dialog, per-chat
   // tool switches (and the engine refusing a turned-off tool), chat deletion.
+  // Per-model thinking / reply / time limits: the Models page card, the chat
+  // header's ⚙ dialog (saves without a reload), Settings wording. Uses any
+  // model from Ollama's store; nothing is loaded.
+  async limits() {
+    const models = await invoke('list_models');
+    const model = models.find((m) => !/embed/i.test(m.name))?.name;
+    await check('a model to configure', !!model, models.map((m) => m.name).join(', '));
+    if (!model) return;
+    const budgets = async () => (await invoke('list_models')).find((m) => m.name === model)?.settings?.budgets ?? {};
+
+    await tab('Models');
+    (await until('model in Models list', () => $$('.item').find((b) => b.querySelector('.n')?.textContent === model), 15000)).click();
+    const think = await until('limits card', () => $('.limits #lim-think'));
+    const reply = $('.limits #lim-reply');
+    await check('thinking budget shows the app default', think.value === '' && think.placeholder === 'default (8192)', think.placeholder);
+    fill(think, '65536');
+    await sleep(200);
+    await check('blank reply budget grows to fit the thinking budget', reply.placeholder === 'at least 73728', reply.placeholder);
+    click('Save settings');
+    await until('thinking budget saved', async () => (await budgets()).thinking_tokens === 65536, 5000).catch(() => {});
+    await check('Models page saves the thinking budget', (await budgets()).thinking_tokens === 65536, JSON.stringify(await budgets()));
+    click($('.limits input[type=checkbox]'));
+    await sleep(200);
+    await check('Unlimited disables the field, turns the reply budget off and warns about the time limit',
+      think.disabled && reply.placeholder === 'none (thinking is unlimited)' && !!$('.limits .warn'), `${think.disabled} / ${reply.placeholder}`);
+    click('Save settings');
+    await until('unlimited saved', async () => (await budgets()).thinking_tokens === 0, 5000).catch(() => {});
+    await check('Unlimited is stored as 0', (await budgets()).thinking_tokens === 0, JSON.stringify(await budgets()));
+
+    await newChat(model);
+    click('Model settings');
+    const dlg = await until('model settings dialog', () => $$('.modal').find((m) => m.querySelector('h3')?.textContent.startsWith('Model settings')));
+    await check('chat header dialog shows the limits', !!dlg.querySelector('.limits') && dlg.querySelector('#lim-think').disabled);
+    fill(dlg.querySelector('#lim-time'), '3600');
+    await sleep(200);
+    click([...dlg.querySelectorAll('footer button')].find((b) => b.textContent.trim() === 'Save'));
+    // (The Models page's toast from above can still be showing.)
+    const noReload = 'Saved. Applies from the next message.';
+    await until('dialog toast', () => $('.toast')?.textContent === noReload, 5000).catch(() => {});
+    await check('saving only limits needs no reload', $('.toast')?.textContent === noReload, $('.toast')?.textContent);
+    const b = await budgets();
+    await check('dialog saves the time limit and keeps the thinking budget', b.wall_seconds === 3600 && b.thinking_tokens === 0, JSON.stringify(b));
+    await check('nothing was loaded', (await invoke('running_models')).length === 0);
+
+    await tab('Settings');
+    await check('Settings says the thinking budget is per block', document.body.textContent.includes('Thinking budget per block'));
+  },
+
   async chatctl() {
     await newChat();
     await check('New chat opens a draft (no chat stored yet)', (await invoke('list_chats')).length === 0);

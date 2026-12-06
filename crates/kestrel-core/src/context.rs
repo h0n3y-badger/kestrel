@@ -35,9 +35,12 @@ pub fn tokens(bytes: usize, bpt: f64) -> u64 {
     (bytes as f64 / bpt).ceil() as u64
 }
 
-/// Tokens kept free for the reply.
-pub fn reserve(n_ctx: u64) -> u64 {
-    (n_ctx / 4).clamp(1024, 8192).min(n_ctx / 2)
+/// Tokens kept free for the reply: a quarter of the context, at least 1024,
+/// at most 8192 or the thinking budget if that is larger (no cap when thinking
+/// is unlimited), and never more than half the context.
+pub fn reserve(n_ctx: u64, thinking_budget: u64) -> u64 {
+    let cap = if thinking_budget == 0 { u64::MAX } else { thinking_budget.max(8192) };
+    (n_ctx / 4).clamp(1024, cap).min(n_ctx / 2)
 }
 
 /// Per-chat bytes-per-token ratios.
@@ -209,6 +212,22 @@ pub fn transcript(previous_summary: Option<&str>, msgs: &[StoredMessage], max_by
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reserve_grows_with_the_thinking_budget() {
+        // The default budget (8192) keeps the old reserve.
+        assert_eq!(reserve(4096, 8192), 1024);
+        assert_eq!(reserve(16384, 8192), 4096);
+        assert_eq!(reserve(131072, 8192), 8192);
+        // A bigger budget is kept free, within a quarter of the context.
+        assert_eq!(reserve(444_000, 65536), 65536);
+        assert_eq!(reserve(65536, 65536), 16384);
+        // Unlimited thinking: a quarter of the context.
+        assert_eq!(reserve(444_000, 0), 111_000);
+        assert_eq!(reserve(8192, 0), 2048);
+        // Tiny contexts: never more than half.
+        assert_eq!(reserve(1536, 8192), 768);
+    }
 
     fn msg(id: i64, role: &str, content: &str) -> StoredMessage {
         StoredMessage {

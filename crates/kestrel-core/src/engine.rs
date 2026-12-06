@@ -263,8 +263,9 @@ impl Engine {
     /// `connect` = connect enabled MCP servers first (a real turn).
     async fn setup(&self, chat: &StoredChat, connect: Option<&dyn EventSink>) -> Result<Setup> {
         let app = self.app_settings()?;
-        let (settings, chat_tools, mode) = harness::chat_settings(&app, &chat.overrides);
+        let (mut settings, chat_tools, mode) = harness::chat_settings(&app, &chat.overrides);
         let eff = self.effective(chat.id)?;
+        settings.budgets = settings.budgets.for_model(&eff.model_settings.budgets);
         let policy = Policy::new(&settings.policy)?;
         let workspace = harness::chat_workspace(&policy, &chat.overrides);
         let caps = self.capabilities(&settings, &chat.model).await;
@@ -464,7 +465,8 @@ impl Engine {
         if n_ctx == 0 {
             return Ok((built, context::tokens(total, bpt), 0, false));
         }
-        let budget = ((n_ctx - context::reserve(n_ctx)) as f64 * bpt) as usize;
+        let reserve = context::reserve(n_ctx, setup.settings.budgets.thinking_tokens);
+        let budget = ((n_ctx - reserve) as f64 * bpt) as usize;
         let placeholder = prompts::ELIDED.len() + context::request_bytes(&[Message::new("tool", "")], None);
         for pass in 0..3 {
             if total <= budget {
@@ -590,7 +592,8 @@ impl Engine {
 
         let b: &Budgets = &settings.budgets;
         let started = Instant::now();
-        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds.max(1));
+        // wall_seconds 0 = no time limit (the deadline branch below is off).
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds);
         let mut stats = TurnStats {
             backend: if Self::is_llama(settings) { "llama.cpp".into() } else { "ollama".into() },
             ctx_limit: n_ctx,
@@ -678,11 +681,13 @@ impl Engine {
             let mut swallowed: Option<u64> = None;
             let mut completion_id: Option<String> = None;
             let mut asked_to_answer = false;
+            // The thinking budget is per thinking block: each round starts a new one.
+            let mut block_thinking: u64 = 0;
             let mut notices: Vec<String> = Vec::new();
             while stop.is_none() {
                 let next = tokio::select! {
                     _ = cancel.cancelled() => { stop = Some(StopReason::User); break; }
-                    _ = tokio::time::sleep_until(deadline) => { stop = Some(StopReason::Timeout { seconds: b.wall_seconds }); break; }
+                    _ = tokio::time::sleep_until(deadline), if b.wall_seconds > 0 => { stop = Some(StopReason::Timeout { seconds: b.wall_seconds }); break; }
                     n = stream.next() => n,
                 };
                 let Some(chunk) = next else { break };
@@ -702,11 +707,12 @@ impl Engine {
                             stats.ttft_ms = req_start.elapsed().as_millis() as u64;
                         }
                         stats.thinking_tokens += 1;
+                        block_thinking += 1;
                         thinking.push_str(t);
                         sink.emit(chat_id, TurnEvent::Thinking { text: t.to_string() });
                         if let Some(hit) = think_det.push(t) {
                             stop = Some(StopReason::Repetition { stream: "thinking", hit });
-                        } else if b.thinking_tokens > 0 && stats.thinking_tokens >= b.thinking_tokens {
+                        } else if b.thinking_tokens > 0 && block_thinking >= b.thinking_tokens {
                             // llama.cpp can end the thinking block and let the model answer;
                             // if it keeps thinking anyway (grace of 256 tokens), stop as usual.
                             let id = completion_id.clone().filter(|_| answer_on_budget && !asked_to_answer);
@@ -719,7 +725,7 @@ impl Engine {
                                 let message = format!("Thinking budget ({} tokens) reached: asked the model to answer now.", b.thinking_tokens);
                                 notices.push(message.clone());
                                 sink.emit(chat_id, TurnEvent::Notice { message });
-                            } else if !asked_to_answer || stats.thinking_tokens >= b.thinking_tokens + 256 {
+                            } else if !asked_to_answer || block_thinking >= b.thinking_tokens + 256 {
                                 stop = Some(StopReason::ThinkingBudget { limit: b.thinking_tokens });
                             }
                         }

@@ -15,7 +15,7 @@ export const TOOL_GROUPS = [
 export const BUDGET_FIELDS = [
   { key: 'tool_calls', label: 'Tool calls per reply' },
   { key: 'total_tokens', label: 'Reply budget (tokens)' },
-  { key: 'thinking_tokens', label: 'Thinking budget (tokens)' },
+  { key: 'thinking_tokens', label: 'Thinking budget per block (tokens)' },
   { key: 'wall_seconds', label: 'Time limit (s)' },
 ];
 

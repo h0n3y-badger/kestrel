@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::guard::{Budgets, RepetitionConfig};
+use crate::guard::{BudgetOverrides, Budgets, RepetitionConfig};
 use crate::sandbox::ShellConfig;
 use crate::tools::policy::PolicyConfig;
 
@@ -81,6 +81,9 @@ pub struct ModelSettings {
     pub mlock: Option<bool>,
     /// Extra llama-server arguments, space separated.
     pub extra_args: Option<String>,
+    /// This model's thinking / reply / time limits over the mode's and the
+    /// app's (see [`Budgets::for_model`]). Not a load setting: no reload.
+    pub budgets: BudgetOverrides,
 }
 
 impl ModelSettings {

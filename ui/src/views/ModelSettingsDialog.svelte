@@ -7,6 +7,7 @@
   import { gb, ctxLabel } from '../lib/format.js';
   import Modal from '../lib/Modal.svelte';
   import MemoryBar from '../lib/MemoryBar.svelte';
+  import ModelLimits from './ModelLimits.svelte';
 
   let { model, modelInfo, running = false, onclose } = $props();
 
@@ -39,8 +40,15 @@
     replan();
   }
 
+  function setBudget(k, v) {
+    ms.budgets = { ...(ms.budgets ?? {}), [k]: v ?? null };
+  }
+
   async function save(reload) {
     busy = reload ? 'reload' : 'save';
+    // Only memory (load) settings need a reload; limits don't.
+    const before = JSON.parse(saved);
+    const loadChanged = Object.keys({ ...before, ...ms }).some((k) => k !== 'budgets' && JSON.stringify(before[k] ?? null) !== JSON.stringify(ms[k] ?? null));
     try {
       await api.saveModelSettings(model, $state.snapshot(ms));
       saved = JSON.stringify(ms);
@@ -50,7 +58,7 @@
         const r = await api.loadModel(model);
         toast(`Loaded ${model}: ${gb(r.vram)} VRAM, ${gb(r.ram)} RAM, context ${ctxLabel(r.ctx)}.`);
       } else {
-        toast(loaded ? 'Saved. Reload the model to apply.' : 'Saved. Applies when the model next loads.');
+        toast(!loadChanged ? 'Saved. Applies from the next message.' : loaded ? 'Saved. Reload the model to apply.' : 'Saved. Applies when the model next loads.');
       }
       onclose();
     } catch (e) {
@@ -69,7 +77,7 @@
 <Modal title="Model settings: {model}" {onclose}>
   {#if ms}
     <div class="col body">
-      <p class="faint small">Per model: every chat using {model} gets these. Changing them reloads the model.</p>
+      <p class="faint small">Per model: every chat using {model} gets these. Memory settings reload the model; limits apply from the next message.</p>
       <div>
         <div class="row">
           <label class="grow" for="q-ctx">Context length</label>
@@ -104,6 +112,8 @@
         </div>
       {/if}
       <MemoryBar {plan} {loaded} />
+      <div class="section-title">Thinking and reply limits</div>
+      <ModelLimits budgets={ms.budgets} set={setBudget} compact />
     </div>
   {/if}
   {#snippet actions()}

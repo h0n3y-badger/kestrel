@@ -35,6 +35,25 @@ Modes are editable (Settings → Harness): prompt, description, tool switches
 built-in can be reset; custom modes can be added. `harness.enabled = false`
 turns the whole harness off (every chat behaves like `plain`).
 
+### Budgets
+
+Each budget resolves per key: model (`ModelSettings.budgets`, Models →
+*Thinking and reply limits* or ⚙ in the chat header) over mode over Settings →
+General → *Runaway safeguards* (`guard::Budgets::for_model`).
+
+* **Thinking budget** counts per thinking block, i.e. per request: each tool
+  round starts a new block. (Before 2026-12 it counted the whole reply, so an
+  agentic reply with several rounds ran out after 8192 thinking tokens in total.)
+  0 = unlimited.
+* **Reply budget** counts thinking + answer across all rounds of a reply; it is
+  also sent as `num_predict` / `max_tokens`. When a *model* sets a thinking
+  budget but no reply budget, the reply budget grows to at least one full block
+  plus 8192 tokens to answer (`guard::ANSWER_ROOM`), and is off when the model's
+  thinking is unlimited. A reply budget set on the model is used as is.
+* **Time limit** per reply in seconds, 0 = none. Time spent waiting for your
+  approval doesn't count. It is not lifted automatically: long thinking on a
+  slow model needs a longer one.
+
 ## System prompt
 
 Assembled per chat, in this order; sections whose tools aren't offered are left
@@ -78,7 +97,10 @@ a switch.
 * Tokens are estimated from bytes with a per-chat ratio, re-calibrated after
   every request from the prompt size llama.cpp reports (start: 3.2 bytes/token).
   The composer's meter shows the estimate against `n_ctx`.
-* A reply reserve of `clamp(n_ctx / 4, 1024, 8192)` tokens stays free.
+* A reply reserve of `clamp(n_ctx / 4, 1024, max(8192, thinking budget))`
+  tokens stays free (no upper clamp when thinking is unlimited), never more than
+  half the context. So a large thinking budget makes compaction start earlier
+  rather than the context filling up mid-thought.
 * Each tool result is capped when stored at 20% of the context
   (`harness.context.tool_result_share`), with a note saying exactly how to read
   on: `read_file offset_line=N`, `web_fetch offset=N`, or "narrow it down" for

@@ -166,11 +166,15 @@
       <div class="card pad col">
         <div class="section-title">Runaway safeguards</div>
         <div class="grid3">
-          <label>Thinking budget (tokens, 0 = none) <input type="number" min="0" step="256" bind:value={s.budgets.thinking_tokens} /></label>
+          <label>Thinking budget per block (0 = none) <input type="number" min="0" step="256" bind:value={s.budgets.thinking_tokens} /></label>
           <label>Reply budget (tokens, 0 = none) <input type="number" min="0" step="256" bind:value={s.budgets.total_tokens} /></label>
           <label>Tool calls per reply <input type="number" min="0" bind:value={s.budgets.tool_calls} /></label>
-          <label>Time limit per reply (s) <input type="number" min="5" bind:value={s.budgets.wall_seconds} /></label>
+          <label>Time limit per reply (s, 0 = none) <input type="number" min="0" bind:value={s.budgets.wall_seconds} /></label>
         </div>
+        <span class="faint small">The thinking budget applies to each thinking block (each tool round starts a new one); the reply budget counts thinking and answer across all rounds. Models can set their own limits (Models → Thinking and reply limits, or ⚙ in the chat header), and so can modes.</span>
+        {#if s.budgets.total_tokens > 0 && (s.budgets.thinking_tokens === 0 || s.budgets.thinking_tokens >= s.budgets.total_tokens)}
+          <span class="tag warn">The reply budget ({s.budgets.total_tokens}) stops a reply before the thinking budget ({s.budgets.thinking_tokens || 'unlimited'}) runs out.</span>
+        {/if}
         <label class="chk"><input type="checkbox" bind:checked={s.repetition.enabled} /> Stop on repetition (loops, repeated sentences, restating the same opening)</label>
         <div class="grid3">
           <label>Loop: min repeats <input type="number" min="2" bind:value={s.repetition.min_loop_repeats} /></label>

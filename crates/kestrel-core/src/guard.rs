@@ -261,19 +261,60 @@ fn shorten(s: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Budgets {
-    /// Max thinking tokens per reply (0 = unlimited).
+    /// Max thinking tokens per thinking block, i.e. per request; each tool
+    /// round starts a new block (0 = unlimited).
     pub thinking_tokens: u64,
     /// Max total generated tokens per reply, thinking + answer, across tool rounds.
     pub total_tokens: u64,
     /// Max tool calls per reply.
     pub tool_calls: u32,
-    /// Wall-clock limit per reply, seconds.
+    /// Wall-clock limit per reply, seconds (0 = none).
     pub wall_seconds: u64,
 }
 
 impl Default for Budgets {
     fn default() -> Self {
         Self { thinking_tokens: 8192, total_tokens: 16384, tool_calls: 12, wall_seconds: 600 }
+    }
+}
+
+/// Room for the answer after a full thinking block, when a model's own
+/// thinking budget sizes its reply budget.
+pub const ANSWER_ROOM: u64 = 8192;
+
+/// Budgets a mode or a model sets; `None` = the level below.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct BudgetOverrides {
+    pub tool_calls: Option<u32>,
+    pub total_tokens: Option<u64>,
+    pub thinking_tokens: Option<u64>,
+    pub wall_seconds: Option<u64>,
+}
+
+impl Budgets {
+    /// These budgets with `o`'s values over them.
+    pub fn overridden(&self, o: &BudgetOverrides) -> Budgets {
+        Budgets {
+            tool_calls: o.tool_calls.unwrap_or(self.tool_calls),
+            total_tokens: o.total_tokens.unwrap_or(self.total_tokens),
+            thinking_tokens: o.thinking_tokens.unwrap_or(self.thinking_tokens),
+            wall_seconds: o.wall_seconds.unwrap_or(self.wall_seconds),
+        }
+    }
+
+    /// A model's own budgets over these (the app's, with the mode's applied).
+    /// A model that sets a thinking budget but no reply budget gets a reply
+    /// budget that never cuts a thinking block short: at least one full block
+    /// plus [`ANSWER_ROOM`], and none at all when its thinking is unlimited.
+    pub fn for_model(&self, m: &BudgetOverrides) -> Budgets {
+        let mut b = self.overridden(m);
+        if let (Some(think), None) = (m.thinking_tokens, m.total_tokens)
+            && b.total_tokens > 0
+        {
+            b.total_tokens = if think == 0 { 0 } else { b.total_tokens.max(think.saturating_add(ANSWER_ROOM)) };
+        }
+        b
     }
 }
 
@@ -434,6 +475,31 @@ mod tests {
         let mut d = RepetitionDetector::new(RepetitionConfig::default(), false);
         let zeros = format!("data = [{}]\n", vec!["0"; 64].join(", "));
         assert_eq!(feed(&mut d, &zeros, 5), None);
+    }
+
+    #[test]
+    fn model_budgets_layer_over_the_mode() {
+        let base = Budgets { thinking_tokens: 8192, total_tokens: 16384, tool_calls: 12, wall_seconds: 600 };
+        // Nothing set: unchanged.
+        assert_eq!(base.for_model(&BudgetOverrides::default()), base);
+        // A bigger thinking budget lifts an inherited reply budget to fit one block + an answer.
+        let b = base.for_model(&BudgetOverrides { thinking_tokens: Some(65536), ..Default::default() });
+        assert_eq!((b.thinking_tokens, b.total_tokens), (65536, 65536 + ANSWER_ROOM));
+        // A smaller one leaves the reply budget alone.
+        let b = base.for_model(&BudgetOverrides { thinking_tokens: Some(2048), ..Default::default() });
+        assert_eq!((b.thinking_tokens, b.total_tokens), (2048, 16384));
+        // Unlimited thinking: no reply budget either.
+        let b = base.for_model(&BudgetOverrides { thinking_tokens: Some(0), ..Default::default() });
+        assert_eq!((b.thinking_tokens, b.total_tokens), (0, 0));
+        // A reply budget set on the model is used as is.
+        let b = base.for_model(&BudgetOverrides { thinking_tokens: Some(0), total_tokens: Some(100_000), ..Default::default() });
+        assert_eq!((b.thinking_tokens, b.total_tokens), (0, 100_000));
+        // An app/mode reply budget of 0 (none) stays none.
+        let none = Budgets { total_tokens: 0, ..base.clone() };
+        assert_eq!(none.for_model(&BudgetOverrides { thinking_tokens: Some(4096), ..Default::default() }).total_tokens, 0);
+        // Time limit and tool calls pass through.
+        let b = base.for_model(&BudgetOverrides { wall_seconds: Some(0), tool_calls: Some(30), ..Default::default() });
+        assert_eq!((b.wall_seconds, b.tool_calls, b.thinking_tokens, b.total_tokens), (0, 30, 8192, 16384));
     }
 
     #[test]

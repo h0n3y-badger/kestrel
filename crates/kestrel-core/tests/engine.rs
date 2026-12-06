@@ -203,6 +203,91 @@ async fn thinking_budget_and_total_budget() {
     assert_eq!(seen.lock().unwrap()[0]["options"]["num_predict"], json!(40));
 }
 
+/// Rounds of 40 thinking tokens, each ending in a list_dir call on its own
+/// directory, then a round that thinks and answers.
+fn thinking_rounds(dir: &std::path::Path, calls: usize) -> Vec<Round> {
+    let block = |r: usize| (0..40).map(move |i| think(&format!("round {r} step {i} weighs option {} ", i * 7 % 13)));
+    let mut rounds: Vec<Round> = (0..calls)
+        .map(|r| {
+            let p = dir.join(format!("d{r}"));
+            std::fs::create_dir_all(&p).unwrap();
+            let chunks = block(r).chain([call("list_dir", json!({"path": p.display().to_string()})), done()]).collect();
+            Round { chunks, delay: Duration::ZERO }
+        })
+        .collect();
+    rounds.push(Round { chunks: block(calls).chain([say("all done"), done()]).collect(), delay: Duration::ZERO });
+    rounds
+}
+
+#[tokio::test]
+async fn thinking_budget_is_per_block_and_per_model() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    // 4 blocks of 40 = 160 thinking tokens in one reply, under a 50-token budget per block.
+    let (host, _) = mock_ollama(thinking_rounds(dir.path(), 3)).await;
+    let s = setup(&host, |a, _| {
+        a.budgets.thinking_tokens = 50;
+        a.budgets.total_tokens = 0;
+        a.repetition.enabled = false;
+    });
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.stop(), None);
+    assert_eq!(rec.tool_results().len(), 3);
+    assert_eq!(s.store.messages(s.chat).unwrap().last().unwrap().content, "all done");
+
+    // The model's own budget wins over the app's.
+    let (host, _) = mock_ollama(thinking_rounds(dir.path(), 1)).await;
+    let s = setup(&host, |a, _| {
+        a.budgets.thinking_tokens = 50;
+        a.repetition.enabled = false;
+    });
+    s.store.set_model_settings("mock", &json!({"budgets": {"thinking_tokens": 30}})).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.stop(), Some(StopReason::ThinkingBudget { limit: 30 }));
+
+    // A model thinking budget lifts the inherited reply budget (60 here, less
+    // than the 160 tokens this reply generates) to one block + room to answer.
+    let (host, seen) = mock_ollama(thinking_rounds(dir.path(), 3)).await;
+    let s = setup(&host, |a, _| {
+        a.budgets.total_tokens = 60;
+        a.repetition.enabled = false;
+    });
+    s.store.set_model_settings("mock", &json!({"budgets": {"thinking_tokens": 45}})).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.stop(), None);
+    let lifted = 45 + kestrel_core::guard::ANSWER_ROOM;
+    assert_eq!(seen.lock().unwrap()[0]["options"]["num_predict"], json!(lifted));
+
+    // Unlimited thinking on the model: no reply budget, no thinking stop.
+    let (host, seen) = mock_ollama(thinking_rounds(dir.path(), 1)).await;
+    let s = setup(&host, |a, _| {
+        a.budgets.thinking_tokens = 10;
+        a.budgets.total_tokens = 20;
+        a.repetition.enabled = false;
+    });
+    s.store.set_model_settings("mock", &json!({"budgets": {"thinking_tokens": 0}})).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.stop(), None);
+    assert!(seen.lock().unwrap()[0]["options"].get("num_predict").is_none());
+}
+
+#[tokio::test]
+async fn time_limit_zero_means_none() {
+    let slow: Vec<Value> = (0..40).map(|i| say(&format!("w{i} "))).chain([done()]).collect();
+    let (host, _) = mock_ollama(vec![Round { chunks: slow, delay: Duration::from_millis(5) }]).await;
+    let s = setup(&host, |a, _| {
+        a.budgets.wall_seconds = 0;
+        a.repetition.enabled = false;
+    });
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.stop(), None);
+    assert!(s.store.messages(s.chat).unwrap().last().unwrap().content.ends_with("w39 "));
+}
+
 #[tokio::test]
 async fn repeated_identical_tool_call_is_refused_then_stopped() {
     let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

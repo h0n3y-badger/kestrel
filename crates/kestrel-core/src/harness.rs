@@ -7,7 +7,7 @@
 //! date but no clock, and only changes when the user changes something that
 //! goes into it (mode, tools, pinned notes, workspace) or the chat is compacted.
 
-use crate::guard::Budgets;
+use crate::guard::{BudgetOverrides, Budgets};
 use crate::settings::{AppSettings, ChatTools};
 use crate::store::{Compaction, Note};
 use crate::tools::policy::{Policy, expand_home};
@@ -73,14 +73,8 @@ impl Default for ContextConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct ModeBudgets {
-    pub tool_calls: Option<u32>,
-    pub total_tokens: Option<u64>,
-    pub thinking_tokens: Option<u64>,
-    pub wall_seconds: Option<u64>,
-}
+/// A mode's budgets (`None` = the app's Safeguards).
+pub type ModeBudgets = BudgetOverrides;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -216,13 +210,7 @@ pub fn chat_mode(s: &AppSettings, overrides: &Value) -> ModeConfig {
 
 /// Mode budgets over the app's.
 pub fn budgets(app: &Budgets, mode: &ModeConfig) -> Budgets {
-    let b = &mode.budgets;
-    Budgets {
-        tool_calls: b.tool_calls.unwrap_or(app.tool_calls),
-        total_tokens: b.total_tokens.unwrap_or(app.total_tokens),
-        thinking_tokens: b.thinking_tokens.unwrap_or(app.thinking_tokens),
-        wall_seconds: b.wall_seconds.unwrap_or(app.wall_seconds),
-    }
+    app.overridden(&mode.budgets)
 }
 
 /// One tool group's switch for a chat. The app setting is the ceiling for
