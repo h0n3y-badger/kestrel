@@ -470,8 +470,9 @@
           // Start of every round: how full the context is after fitting. `elided` counts
           // tool results dropped this round; `compacted` = auto-compacted this round.
           ctxInfo = { used: ev.used ?? 0, limit: ev.limit ?? 0, elided: (ctxInfo?.elided ?? 0) + (Number(ev.elided) || 0) };
-          if (!ev.compacted) return;
-          ev = { type: 'notice', message: 'The conversation outgrew the context: earlier messages are now summarized for the model.' };
+          // The core sends its own notice saying what was summarised; pick up the summary.
+          if (ev.compacted) refreshContext();
+          return;
         }
         // Fast models send hundreds of events a second: apply them in batches, one
         // render and one scroll (layout) per batch instead of per token.
@@ -640,7 +641,7 @@
             {#if thinkingNow && isLlama()}<button class="pill" onclick={answerNow} title="End the thinking and let the model answer now"><Icon name="fast" size={13} />Answer now</button>{/if}
             <div class="grow"></div>
             {#if !isDraft && meter}
-              <ContextMeter used={meter.used} limit={meter.limit} elided={meter.elided} compaction={current.compaction} {compacting} {canCompact} oncompact={compact} onviewsummary={() => (showSummary = true)} onundo={undoCompaction} />
+              <ContextMeter used={meter.used} limit={meter.limit} elided={meter.elided} compaction={current.compaction} compactAt={app.settings?.harness?.context?.auto_compact === false ? 0 : (app.settings?.harness?.context?.compact_at ?? 0.75)} {compacting} {canCompact} oncompact={compact} onviewsummary={() => (showSummary = true)} onundo={undoCompaction} />
             {/if}
             {#if running}
               <button class="send stop" onclick={stop} aria-label="Stop" title="Stop (Esc)"><Icon name="stop" size={14} stroke={2.4} /></button>

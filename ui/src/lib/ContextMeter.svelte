@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte';
   import { ktok } from './harness.js';
 
-  let { used = 0, limit = 0, elided = 0, compaction = null, compacting = false, canCompact = true, oncompact, onviewsummary, onundo } = $props();
+  let { used = 0, limit = 0, elided = 0, compaction = null, compactAt = 0, compacting = false, canCompact = true, oncompact, onviewsummary, onundo } = $props();
   let open = $state(false);
   let root = $state();
 
@@ -50,6 +50,7 @@
       {:else}
         <div class="small muted">~{used.toLocaleString()} tokens. The limit is known once the model is loaded.</div>
       {/if}
+      {#if compactAt > 0}<div class="small faint">Auto-compacts at {Math.round(compactAt * 100)}%{limit > 0 ? ` (~${ktok(Math.round(limit * compactAt))})` : ''}. Change it in Settings → Harness → Context.</div>{/if}
       {#if elided > 0}<div class="small faint">{elided} old tool result{elided > 1 ? 's were' : ' was'} dropped from the model's context to make room (marked in the transcript).</div>{/if}
       {#if compaction}
         <div class="sub col">
@@ -62,7 +63,7 @@
       {/if}
       <div class="sub col">
         <button class="small" onclick={compact} disabled={!canCompact || compacting}><Icon name="compact" size={13} /> Compact now</button>
-        <span class="faint small">The model writes a summary of everything before your last two messages; the summary replaces them in its context. The transcript stays as it is.</span>
+        <span class="faint small">The model writes a summary of everything before your last two messages (or, when the last reply is big on its own, of its earlier steps); the summary replaces them in its context. The transcript stays as it is.</span>
       </div>
     </div>
   {/if}

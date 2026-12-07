@@ -142,6 +142,30 @@ Rules:
 /// Ends the user message that carries the transcript to summarise.
 pub const COMPACTION_REQUEST: &str = "Write the handoff summary of the conversation above now.";
 
+/// Ends the transcript of one part of a compaction done in parts.
+pub const COMPACTION_PART_REQUEST: &str = "This is part {n} of {total} of the conversation, in order; the other parts are summarised separately and merged later. \
+Write the handoff summary of this part now. Keep what a later part may need (open tasks, exact names, paths and numbers).";
+
+/// System prompt for merging the summaries of a compaction done in parts.
+pub const COMPACTION_MERGE: &str = "\
+You merge handoff summaries of consecutive parts of one conversation between a user and an AI assistant into a single handoff summary. The assistant will continue from your summary alone.
+
+Output only these markdown sections, as terse bullets. Skip a section if it would be empty.
+## Goal
+## Preferences and decisions
+## Facts found
+## Work done
+## Open
+
+Rules:
+- The parts are in order. Where they disagree, the later part is the current state: a task opened in one part and finished in a later one is done.
+- Remove duplicates. Keep exact names, numbers, paths, URLs, commands and error messages.
+- Add nothing that isn't in the parts. Don't answer the user, don't call tools, don't mention parts or that this is a summary.
+- At most 600 words, in the language of the conversation.";
+
+/// Ends the user message that carries the part summaries to merge.
+pub const COMPACTION_MERGE_REQUEST: &str = "Merge the part summaries above into one handoff summary now.";
+
 /// Tool result when the tool-call cap is reached (the next round has no tools).
 pub const TOOL_CAP_REACHED: &str = "Not run: this reply has used up its tool calls, and tools are now off. Reply in text only: answer with what you already have and say briefly what you couldn't check.";
 

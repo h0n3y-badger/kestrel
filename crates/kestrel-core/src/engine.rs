@@ -186,6 +186,8 @@ pub struct ContextInfo {
     /// The context size; 0 = the model isn't loaded.
     pub limit: u64,
     pub compaction: Option<Compaction>,
+    /// Share of the context at which auto-compact summarises; 0 = off.
+    pub compact_at: f64,
 }
 
 /// The conversation as sent, and what the fitter knows about each stored message.
@@ -378,6 +380,7 @@ impl Engine {
             used: context::tokens(bytes, self.ratios.get(chat_id)),
             limit: self.known_ctx(&setup.settings, &chat.model, &setup.eff.model_settings),
             compaction,
+            compact_at: { let c = &setup.settings.harness.context; if c.auto_compact { c.compact_share() } else { 0.0 } },
         })
     }
 
@@ -385,8 +388,7 @@ impl Engine {
     /// elided tool results replaced, and thinking only on the current reply's
     /// earlier rounds (models are trained without older reasoning).
     fn build(&self, chat_id: i64, system: &str, compaction: Option<&Compaction>) -> Result<Built> {
-        let upto = compaction.map_or(0, |c| c.upto_message_id);
-        let stored: Vec<StoredMessage> = self.store.messages(chat_id)?.into_iter().filter(|m| m.id > upto).collect();
+        let stored = self.uncovered(chat_id, compaction)?;
         let last_user = stored.iter().rposition(|m| m.role == "user");
         let mut msgs = Vec::with_capacity(stored.len() + 1);
         if !system.is_empty() {
@@ -409,20 +411,66 @@ impl Engine {
         Ok(Built { msgs, items, stored })
     }
 
-    /// Ask the model for a summary of `msgs` (and the previous summary).
-    async fn summarize(&self, backend: &Chat, model: &str, caps: &[String], n_ctx: u64, bpt: f64, previous: Option<&Compaction>, msgs: &[StoredMessage]) -> Result<String> {
+    /// The messages the summary doesn't cover, plus the last user message when
+    /// it does (a compaction inside a long reply covers the request itself, but
+    /// the model keeps seeing it verbatim).
+    fn uncovered(&self, chat_id: i64, compaction: Option<&Compaction>) -> Result<Vec<StoredMessage>> {
+        let upto = compaction.map_or(0, |c| c.upto_message_id);
+        let all = self.store.messages(chat_id)?;
+        let last_user = all.iter().rposition(|m| m.role == "user");
+        Ok(all.into_iter().enumerate().filter(|(i, m)| m.id > upto || Some(*i) == last_user).map(|(_, m)| m).collect())
+    }
+
+    /// Ask the model for a summary of `msgs` (and the previous summary). A
+    /// transcript too big for one request is summarised in parts (each request
+    /// sees only its own part), and the part summaries are merged.
+    #[allow(clippy::too_many_arguments, clippy::single_range_in_vec_init)]
+    async fn summarize(
+        &self,
+        backend: &Chat,
+        model: &str,
+        caps: &[String],
+        n_ctx: u64,
+        bpt: f64,
+        previous: Option<&Compaction>,
+        msgs: &[StoredMessage],
+        split: bool,
+        status: &(dyn Fn(String) + Sync),
+    ) -> Result<String> {
         let out_tokens = 1200u64;
         let room = n_ctx.saturating_sub(out_tokens + 800).max(1024);
-        let transcript = context::transcript(previous.map(|c| c.summary.as_str()), msgs, (room as f64 * bpt * 0.9) as usize);
+        let max_bytes = (room as f64 * bpt * 0.9) as usize;
+        let prev = previous.map(|c| c.summary.as_str());
+        let parts = if split { context::split_for_summary(prev, msgs, max_bytes, 8) } else { vec![0..msgs.len()] };
+        if parts.len() == 1 {
+            let transcript = context::transcript(prev, msgs, max_bytes);
+            return self.summary_request(backend, model, caps, out_tokens, prompts::COMPACTION, &format!("{transcript}\n\n---\n{}", prompts::COMPACTION_REQUEST)).await;
+        }
+        let total = parts.len();
+        let mut summaries = Vec::with_capacity(total);
+        for (i, r) in parts.into_iter().enumerate() {
+            status(format!("Summarizing earlier messages, part {} of {total}…", i + 1));
+            let transcript = context::transcript(if i == 0 { prev } else { None }, &msgs[r], max_bytes);
+            let ask = prompts::COMPACTION_PART_REQUEST.replace("{n}", &(i + 1).to_string()).replace("{total}", &total.to_string());
+            summaries.push(self.summary_request(backend, model, caps, out_tokens, prompts::COMPACTION, &format!("{transcript}\n\n---\n{ask}")).await?);
+        }
+        status(format!("Combining the {total} summaries…"));
+        let joined: String = summaries.iter().enumerate().map(|(i, s)| format!("# Part {} of {total}\n{}\n\n", i + 1, s.trim())).collect();
+        match self.summary_request(backend, model, caps, 1600, prompts::COMPACTION_MERGE, &format!("{joined}---\n{}", prompts::COMPACTION_MERGE_REQUEST)).await {
+            Ok(s) => Ok(s),
+            // Better the parts side by side than no summary at all.
+            Err(_) => Ok(joined.trim().to_string()),
+        }
+    }
+
+    /// One summary request: no tools, thinking off, the reply text.
+    async fn summary_request(&self, backend: &Chat, model: &str, caps: &[String], out_tokens: u64, system: &str, user: &str) -> Result<String> {
         let mut options = serde_json::Map::new();
         options.insert("temperature".into(), json!(0.3));
         options.insert("num_predict".into(), json!(out_tokens));
         let req = ChatRequest {
             model: model.to_string(),
-            messages: vec![
-                Message::new("system", prompts::COMPACTION),
-                Message::new("user", format!("{transcript}\n\n---\n{}", prompts::COMPACTION_REQUEST)),
-            ],
+            messages: vec![Message::new("system", system), Message::new("user", user)],
             tools: None,
             think: caps.iter().any(|c| c == "thinking").then(|| json!(false)),
             options,
@@ -447,28 +495,52 @@ impl Engine {
     }
 
     /// Summarise everything before the last two exchanges and store it.
-    async fn compact_with(&self, chat_id: i64, model: &str, backend: &Chat, caps: &[String], n_ctx: u64, previous: Option<&Compaction>) -> Result<Compaction> {
+    /// Summarise `stored[..n]` (the messages after the previous summary, see
+    /// [`Self::uncovered`]) into a new summary that ends at message `point`.
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_with(
+        &self,
+        chat_id: i64,
+        model: &str,
+        backend: &Chat,
+        caps: &[String],
+        n_ctx: u64,
+        previous: Option<&Compaction>,
+        stored: &[StoredMessage],
+        (point, n): (i64, usize),
+        split: bool,
+        status: &(dyn Fn(String) + Sync),
+    ) -> Result<Compaction> {
         let upto = previous.map_or(0, |c| c.upto_message_id);
-        let stored: Vec<StoredMessage> = self.store.messages(chat_id)?.into_iter().filter(|m| m.id > upto).collect();
-        let (point, n) = context::compaction_point(&stored).context("nothing to summarise yet: the last two exchanges always stay as they are")?;
-        let summary = self.summarize(backend, model, caps, n_ctx, self.ratios.get(chat_id), previous, &stored[..n]).await?;
-        let covered = previous.map_or(0, |c| c.messages_covered) + n as i64;
+        let summary = self.summarize(backend, model, caps, n_ctx, self.ratios.get(chat_id), previous, &stored[..n], split, status).await?;
+        // The pinned user message may already be counted.
+        let covered = previous.map_or(0, |c| c.messages_covered) + stored[..n].iter().filter(|m| m.id > upto).count() as i64;
         self.store.set_compaction(chat_id, point, &summary, covered)
     }
 
     /// Compact a chat now (the "Compact" button). Loads the model if needed.
+    /// Summarises everything before the last two exchanges, or, when the last
+    /// reply is big on its own, everything but its latest rounds.
     pub async fn compact_chat(&self, chat_id: i64) -> Result<Compaction> {
         let chat = self.store.chat(chat_id)?.context("no such chat")?;
         let setup = self.setup(&chat, None).await?;
         let backend = self.chat_backend(&setup.settings, &chat.model).await?;
         let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings).max(4096);
         let previous = self.store.compaction(chat_id)?;
-        self.compact_with(chat_id, &chat.model, &backend, &setup.caps, n_ctx, previous.as_ref()).await
+        let stored = self.uncovered(chat_id, previous.as_ref())?;
+        let keep = (n_ctx as f64 * self.ratios.get(chat_id) / 4.0) as usize;
+        let point = context::pick_compaction(&stored, keep).context("nothing to summarise yet: the last two exchanges always stay as they are")?;
+        let split = setup.settings.harness.context.split_summaries;
+        self.compact_with(chat_id, &chat.model, &backend, &setup.caps, n_ctx, previous.as_ref(), &stored, point, split, &|_| {}).await
     }
 
-    /// Fit the next request into the context: drop old tool results, then
-    /// compact, then drop the current reply's older results. Everything dropped
-    /// stays dropped (marked in the store), so later requests share the prefix.
+    /// Fit the next request into the context. With auto-compact, once the
+    /// request would fill `compact_at` of the context, the model summarises
+    /// what came before (between exchanges, or inside a reply that has grown
+    /// too big on its own). Over the hard budget (context minus the reply
+    /// reserve): drop old tool results, compact if that hasn't happened, then
+    /// drop the current reply's older results. Everything dropped stays dropped
+    /// (marked in the store), so later requests share the prefix.
     #[allow(clippy::too_many_arguments)]
     async fn fit(
         &self,
@@ -480,6 +552,7 @@ impl Engine {
         system: &mut String,
         compaction: &mut Option<Compaction>,
         sink: &dyn EventSink,
+        cancel: &CancellationToken,
     ) -> Result<(Built, u64, u32, bool)> {
         let bpt = self.ratios.get(chat_id);
         let tools = setup.tools.as_deref();
@@ -489,30 +562,60 @@ impl Engine {
         if n_ctx == 0 {
             return Ok((built, context::tokens(total, bpt), 0, false));
         }
+        let cfg = &setup.settings.harness.context;
         let reserve = context::reserve(n_ctx, setup.settings.budgets.thinking_tokens);
         let budget = ((n_ctx - reserve) as f64 * bpt) as usize;
+        let soft = if cfg.auto_compact { ((n_ctx as f64 * cfg.compact_share() * bpt) as usize).min(budget) } else { budget };
         let placeholder = prompts::ELIDED.len() + context::request_bytes(&[Message::new("tool", "")], None);
-        for pass in 0..3 {
-            if total <= budget {
+        let status = |message: String| sink.emit(chat_id, TurnEvent::Status { message });
+        let mut tried = false;
+        // 0: compact at the threshold; 1: drop earlier replies' results; 2: compact; 3: drop the current reply's older results.
+        for step in 0..4 {
+            if total <= if step == 0 { soft } else { budget } {
+                if step == 0 {
+                    continue;
+                }
                 break;
             }
-            match pass {
-                0 | 2 => {
-                    let (ids, _) = context::plan_elisions(&built.items, total, budget, pass == 2, placeholder);
+            match step {
+                1 | 3 => {
+                    let (ids, _) = context::plan_elisions(&built.items, total, budget, step == 3, placeholder);
                     for id in &ids {
                         self.store.merge_message_meta(*id, &json!({"elided": true}))?;
                     }
                     elided += ids.len() as u32;
                 }
                 _ => {
-                    if !setup.settings.harness.context.auto_compact || context::compaction_point(&built.stored).is_none() {
+                    if !cfg.auto_compact || tried {
                         continue;
                     }
-                    sink.emit(chat_id, TurnEvent::Status { message: "Summarizing earlier messages to fit the context…".into() });
-                    match self.compact_with(chat_id, model, backend, &setup.caps, n_ctx, compaction.as_ref()).await {
+                    // What stays verbatim should leave room to work before the next compaction.
+                    let Some(point) = context::pick_compaction(&built.stored, soft / 3) else { continue };
+                    let last_user = built.stored.iter().rposition(|m| m.role == "user");
+                    let gain: usize = built.items[..point.1].iter().enumerate().filter(|(i, _)| Some(*i) != last_user).map(|(_, it)| it.bytes).sum();
+                    // Only when it frees a worthwhile share: a summary costs a model call, and
+                    // when the bulk is tool definitions or the newest results it wouldn't help.
+                    if gain < total / 10 {
+                        continue;
+                    }
+                    tried = true;
+                    let in_reply = last_user.is_none_or(|u| u < point.1);
+                    status(if in_reply { "Summarizing this reply's earlier steps to free up context…".into() } else { "Summarizing earlier messages to free up context…".into() });
+                    let run = self.compact_with(chat_id, model, backend, &setup.caps, n_ctx, compaction.as_ref(), &built.stored, point, cfg.split_summaries, &status);
+                    let res = tokio::select! {
+                        r = run => r,
+                        // Stopped: leave the chat as it was; the request after this sees the cancel.
+                        _ = cancel.cancelled() => break,
+                    };
+                    match res {
                         Ok(c) => {
+                            let pct = context::tokens(total, bpt) * 100 / n_ctx;
                             sink.emit(chat_id, TurnEvent::Notice {
-                                message: format!("Earlier messages ({} so far) were summarized to fit the model's context.", c.messages_covered),
+                                message: if in_reply {
+                                    format!("The context was {pct}% full: this reply's earlier steps (and everything before) were summarized. Your request and the latest steps stay as they are.")
+                                } else {
+                                    format!("The context was {pct}% full: earlier messages ({} so far) were summarized.", c.messages_covered)
+                                },
                             });
                             *compaction = Some(c);
                             *system = harness::join(&self.sections(setup, compaction.as_ref())?);
@@ -681,7 +784,7 @@ impl Engine {
                 options.insert("num_predict".into(), json!(b.total_tokens.saturating_sub(used).max(1)));
             }
             let (built, est, elided, compacted) =
-                self.fit(chat_id, &chat.model, &setup, &backend, n_ctx, &mut system, &mut compaction, sink).await?;
+                self.fit(chat_id, &chat.model, &setup, &backend, n_ctx, &mut system, &mut compaction, sink, &cancel).await?;
             sink.emit(chat_id, TurnEvent::Context { used: est, limit: n_ctx, elided, compacted });
             let mut msgs = built.msgs;
             if let Some(nudge) = nudge_now.take() {

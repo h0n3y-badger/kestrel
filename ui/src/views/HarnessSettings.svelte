@@ -171,7 +171,14 @@
 
   <div class="card pad col">
     <div class="section-title">Context</div>
-    <label class="chk"><input type="checkbox" bind:checked={h.context.auto_compact} /> Summarise older messages automatically when the conversation outgrows the context</label>
+    <label class="chk"><input type="checkbox" bind:checked={h.context.auto_compact} /> Summarise older messages automatically (auto-compact)</label>
+    <div class="grid2">
+      <label>Auto-compact when the context is this full (%)
+        <input type="number" min="30" max="95" step="5" disabled={!h.context.auto_compact} value={Math.round((h.context.compact_at ?? 0.75) * 100)} oninput={(e) => { const v = Number(e.currentTarget.value); if (v >= 30 && v <= 95) h.context.compact_at = v / 100; }} />
+      </label>
+      <div class="faint small note">Checked before every step, so it also catches one prompt that keeps working: its earlier steps are summarised, your request and the latest steps stay word for word. It skips a summary that would free less than about 10% of what is in the context.</div>
+    </div>
+    <label class="chk"><input type="checkbox" bind:checked={h.context.split_summaries} /> Summarise in parts when the messages don't fit in one request: each part on its own, then the parts merged (auto and "Compact now")</label>
     <div class="grid2">
       <label>One tool result may take at most (% of the context)
         <input type="number" min="5" max="60" step="5" value={share(h.context.tool_result_share)} oninput={(e) => { const v = Number(e.currentTarget.value); if (v > 0) h.context.tool_result_share = Math.min(0.9, v / 100); }} />

@@ -228,6 +228,8 @@ async fn thinking_budget_is_per_block_and_per_model() {
         a.budgets.thinking_tokens = 50;
         a.budgets.total_tokens = 0;
         a.repetition.enabled = false;
+        // The thinking fills the 4096-token default context; this test is about budgets.
+        a.harness.context.auto_compact = false;
     });
     let rec = Recorder::default();
     s.engine.run_turn(s.chat, Some("go"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
@@ -565,7 +567,7 @@ async fn tool_output_is_capped_and_old_results_elided() {
     let read = |f: &str| Round { chunks: vec![call("read_file", json!({"path": format!("{}/{f}", dir.path().display())})), done()], delay: Duration::ZERO };
     let rounds = vec![read("a"), read("b"), read("c"), Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO }];
     let (host, seen) = mock_ollama(rounds).await;
-    let s = setup(&host, |_, _| {});
+    let s = setup(&host, |a, _| a.harness.context.auto_compact = false); // elision alone
     s.store.set_model_settings("mock", &json!({"num_ctx": 8192})).unwrap();
     let rec = Recorder::default();
     s.engine.run_turn(s.chat, Some("read them"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
@@ -620,6 +622,133 @@ async fn long_chat_is_compacted_and_summary_used() {
     let first = s.store.messages(s.chat).unwrap()[0].id;
     s.store.truncate_chat_from(s.chat, first).unwrap();
     assert!(s.store.compaction(s.chat).unwrap().is_none());
+}
+
+/// Three earlier exchanges of ~8 KB each, then "next?": about 18k tokens in a
+/// 32k context. Returns the requests the mock saw.
+async fn threshold_run(compact_at: Option<f64>) -> (Arc<Mutex<Vec<Value>>>, Setup) {
+    let rounds = vec![
+        Round { chunks: vec![say("- Goal: compare three engines."), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("Engine B."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |a, _| {
+        if let Some(c) = compact_at {
+            a.harness.context.compact_at = c;
+        }
+    });
+    s.store.set_model_settings("mock", &json!({"num_ctx": 32768})).unwrap();
+    for (role, tag) in [("user", "OLDEST-Q"), ("assistant", "oldest-a"), ("user", "middle-q"), ("assistant", "middle-a")] {
+        s.store.add_message(s.chat, role, &format!("{tag} {}", "words ".repeat(1600)), None, None, None, &json!({})).unwrap();
+    }
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("next?"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    (seen, s)
+}
+
+#[tokio::test]
+async fn auto_compact_threshold_is_a_setting() {
+    // Default 75%: ~18k of 32k tokens stays as it is.
+    let (seen, s) = threshold_run(None).await;
+    assert!(s.store.compaction(s.chat).unwrap().is_none());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let info = s.engine.context_info(s.chat).await.unwrap();
+    assert!((info.compact_at - 0.75).abs() < 1e-9 && info.used > 32768 * 2 / 5 && info.used < 32768 * 3 / 4, "{} {}", info.used, info.compact_at);
+    // At 40% the same chat is summarised before the reply.
+    let (seen, s) = threshold_run(Some(0.4)).await;
+    let c = s.store.compaction(s.chat).unwrap().expect("compacted at 40%");
+    assert!(c.summary.contains("three engines") && c.messages_covered == 2, "{c:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(system_of(&seen[0]).contains("You write a handoff summary"));
+    let body = seen[1]["messages"].to_string();
+    assert!(!body.contains("OLDEST-Q") && body.contains("middle-q") && system_of(&seen[1]).contains("three engines"));
+}
+
+#[tokio::test]
+async fn one_long_reply_is_compacted_inside_and_keeps_the_request() {
+    let dir = tempfile::Builder::new().prefix(".engine-test").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for f in ["a", "b", "c"] {
+        // c is small: after reading it the context stays under the threshold.
+        let body: String = (0..if f == "c" { 60 } else { 600 }).map(|i| format!("{f} line {i}\n")).collect();
+        std::fs::write(dir.path().join(f), body).unwrap();
+    }
+    let read = |f: &str| Round { chunks: vec![call("read_file", json!({"path": format!("{}/{f}", dir.path().display())})), done()], delay: Duration::ZERO };
+    let rounds = vec![
+        read("a"),
+        read("b"),
+        Round { chunks: vec![say("## Work done\n- Read a: 600 lines, a line 0 to a line 599."), done()], delay: Duration::ZERO },
+        read("c"),
+        Round { chunks: vec![say("All three read."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |a, _| a.harness.context.compact_at = 0.5);
+    s.store.set_model_settings("mock", &json!({"num_ctx": 16384})).unwrap();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("READ-REQUEST read a, b and c"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let sizes: Vec<usize> = seen.iter().map(|r| r.to_string().len()).collect();
+    assert_eq!(seen.len(), 5, "request sizes {sizes:?}");
+    assert!(system_of(&seen[2]).contains("You write a handoff summary"), "the third request is the summary: {sizes:?}");
+    let transcript = seen[2]["messages"][1]["content"].as_str().unwrap();
+    assert!(transcript.contains("READ-REQUEST") && transcript.contains("a line 0") && !transcript.contains("b line 0"));
+    // The request after it: the user's message verbatim, then only the latest round.
+    let msgs = seen[3]["messages"].as_array().unwrap();
+    assert!(system_of(&seen[3]).contains("Read a: 600 lines"));
+    assert_eq!(msgs[1]["role"], "user");
+    assert!(msgs[1]["content"].as_str().unwrap().contains("READ-REQUEST"));
+    assert_eq!(msgs[2]["role"], "assistant");
+    let body = serde_json::to_string(&msgs[1..]).unwrap();
+    assert!(!body.contains("a line 0") && body.contains("b line 0"), "{body:.300}");
+    drop(seen);
+    let c = s.store.compaction(s.chat).unwrap().unwrap();
+    assert_eq!(c.messages_covered, 3, "user message, call, result");
+    assert_eq!(s.store.messages(s.chat).unwrap().last().unwrap().content, "All three read.");
+    let notices: Vec<String> = rec.0.lock().unwrap().iter().filter_map(|e| match e {
+        TurnEvent::Notice { message } => Some(message.clone()),
+        _ => None,
+    }).collect();
+    assert!(notices.iter().any(|n| n.contains("this reply's earlier steps")), "{notices:?}");
+    // The transcript keeps everything; the context shows the summary instead.
+    assert!(s.store.messages(s.chat).unwrap().iter().any(|m| m.content.contains("a line 0")));
+    let info = s.engine.context_info(s.chat).await.unwrap();
+    assert!(info.compaction.is_some());
+}
+
+#[tokio::test]
+async fn a_compaction_too_big_for_one_request_is_done_in_two_halves_then_merged() {
+    let rounds = vec![
+        Round { chunks: vec![say("- Goal: GOAL-FROM-PART-ONE"), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("- Decided: DECISION-FROM-PART-TWO"), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("## Goal\n- GOAL-FROM-PART-ONE\n## Preferences and decisions\n- DECISION-FROM-PART-TWO"), done()], delay: Duration::ZERO },
+        Round { chunks: vec![say("Answer."), done()], delay: Duration::ZERO },
+    ];
+    let (host, seen) = mock_ollama(rounds).await;
+    let s = setup(&host, |_, _| {});
+    s.store.set_model_settings("mock", &json!({"num_ctx": 4096})).unwrap();
+    // A summary request has room for ~6 KB of transcript; the four oldest messages are ~10 KB.
+    for (role, tag) in [("user", "MSG-ONE"), ("assistant", "MSG-TWO"), ("user", "MSG-THREE"), ("assistant", "MSG-FOUR"), ("user", "MSG-FIVE"), ("assistant", "MSG-SIX")] {
+        s.store.add_message(s.chat, role, &format!("{tag} {}", "words ".repeat(400)), None, None, None, &json!({})).unwrap();
+    }
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go on"), &rec, &YesMan::default(), CancellationToken::new()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let user = |i: usize| seen[i]["messages"][1]["content"].as_str().unwrap().to_string();
+    // Part 1 sees only the first half, part 2 only the second.
+    assert!(user(0).contains("MSG-ONE") && user(0).contains("MSG-TWO") && !user(0).contains("MSG-THREE") && user(0).contains("part 1 of 2"));
+    assert!(user(1).contains("MSG-THREE") && user(1).contains("MSG-FOUR") && !user(1).contains("MSG-ONE") && user(1).contains("part 2 of 2"));
+    // The merge gets both summaries, nothing else.
+    assert!(system_of(&seen[2]).contains("You merge handoff summaries"));
+    assert!(user(2).contains("GOAL-FROM-PART-ONE") && user(2).contains("DECISION-FROM-PART-TWO") && !user(2).contains("MSG-ONE"));
+    let c = s.store.compaction(s.chat).unwrap().unwrap();
+    assert!(c.summary.starts_with("## Goal") && c.messages_covered == 4);
+    assert!(system_of(&seen[3]).contains("DECISION-FROM-PART-TWO"));
+    let statuses: Vec<String> = rec.0.lock().unwrap().iter().filter_map(|e| match e {
+        TurnEvent::Status { message } => Some(message.clone()),
+        _ => None,
+    }).collect();
+    assert!(statuses.iter().any(|m| m.contains("part 2 of 2")) && statuses.iter().any(|m| m.contains("Combining")), "{statuses:?}");
 }
 
 #[tokio::test]

@@ -105,14 +105,37 @@ a switch.
   (`harness.context.tool_result_share`), with a note saying exactly how to read
   on: `read_file offset_line=N`, `web_fetch offset=N`, or "narrow it down" for
   searches and commands. The audit log keeps the full output.
-* Over budget, in order: (1) tool results of earlier replies are dropped,
-  oldest first; (2) if auto-compact is on, everything before the last two user
-  messages is summarised by the model (no tools, thinking off) and the summary
-  goes into the system prompt; (3) older results of the current reply are
+* **Auto-compact threshold**: before every request (every round of a reply),
+  if auto-compact is on and the request would fill `harness.context.compact_at`
+  of the context (default 0.75, Settings → Harness → Context, 30–95%), the
+  model summarises what came before (no tools, thinking off) and the summary
+  goes into the system prompt. Where it cuts:
+  * before the last two user messages, when what stays after that fits a
+    third of the threshold;
+  * otherwise inside the current reply (one prompt that has run through many
+    tool rounds): everything up to its latest rounds, keeping what fits a third
+    of the threshold and always the last round. The user's request is covered
+    by the summary but still sent verbatim (`Engine::uncovered` keeps the last
+    user message), so the model always sees what it was asked.
+  A compaction that would free less than 10% of the request is skipped (the
+  bulk is tool definitions or the newest result, and a summary costs a model
+  call). A Stop during a summary abandons it and leaves the chat as it was.
+* **Summaries in parts** (`harness.context.split_summaries`, default on): when
+  the transcript to summarise doesn't fit one request (the context minus ~2k
+  tokens), it is halved by size at a user/assistant message near the middle,
+  repeatedly, up to 8 parts. Each part is summarised in its own request (the
+  previous summary goes with the first part only), then one more request
+  merges the part summaries (later part wins on conflicts, at most 600 words).
+  If the merge fails, the part summaries are kept side by side. Off: one
+  request with the transcript clipped harder, as before.
+* Over the hard budget (context minus the reply reserve), in order: (1) tool
+  results of earlier replies are dropped, oldest first; (2) compaction as above,
+  if it hasn't run this round; (3) older results of the current reply are
   dropped, never the newest. Drops are permanent (`meta.elided`) so the prompt
   prefix stays cache-stable; the chat shows a badge on the card and a divider
   with "View summary" / "Undo" where the summary starts. "Compact" in the
-  composer does (2) on demand. Editing a message the summary covers removes it.
+  composer compacts on demand (same choice of cut). Editing a message the
+  summary covers removes it. The context meter's popover shows the threshold.
 * Reasoning from earlier rounds of the *current* reply is sent back
   (`reasoning_content`, which llama.cpp maps to gpt-oss's `thinking`);
   reasoning from earlier replies is not, as the models were trained.

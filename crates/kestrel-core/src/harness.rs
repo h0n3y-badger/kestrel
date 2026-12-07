@@ -63,13 +63,25 @@ impl Default for HarnessConfig {
 pub struct ContextConfig {
     /// Summarise older messages when the conversation outgrows the context.
     pub auto_compact: bool,
+    /// With `auto_compact`: summarise once the next request would fill this
+    /// share of the context (also inside one long reply).
+    pub compact_at: f64,
+    /// Summarise a transcript too big for one request in parts, then merge.
+    pub split_summaries: bool,
     /// Largest share of the context one tool result may take.
     pub tool_result_share: f64,
 }
 
 impl Default for ContextConfig {
     fn default() -> Self {
-        Self { auto_compact: true, tool_result_share: 0.2 }
+        Self { auto_compact: true, compact_at: 0.75, split_summaries: true, tool_result_share: 0.2 }
+    }
+}
+
+impl ContextConfig {
+    /// `compact_at` within sensible bounds.
+    pub fn compact_share(&self) -> f64 {
+        if self.compact_at.is_finite() { self.compact_at.clamp(0.3, 0.95) } else { 0.75 }
     }
 }
 
