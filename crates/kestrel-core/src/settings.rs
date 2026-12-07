@@ -284,6 +284,10 @@ pub struct AppSettings {
     /// When `web_fetch` asks first: "unlisted" (URLs that weren't in a search
     /// result or a message from you), "always" or "never".
     pub web_fetch_approval: String,
+    /// Who answers tool calls that would ask: "normal" (the user, every time),
+    /// "auto" (jess decides: allow, ask or refuse) or "unbound" (yes to all).
+    /// Default for chats; a chat can pick its own (`overrides.permissions`).
+    pub permission_mode: String,
     /// External MCP servers whose tools are offered to the model.
     pub mcp_servers: Vec<crate::mcp::McpServerConfig>,
     /// Ollama embedding model for memory search ("" = FTS only).
@@ -326,6 +330,7 @@ impl Default for AppSettings {
             tools_web: true,
             web: kestrel_search::Config::default(),
             web_fetch_approval: "unlisted".into(),
+            permission_mode: "normal".into(),
             mcp_servers: Vec::new(),
             embedding_model: String::new(),
             keep_alive: "30m".into(),

@@ -40,6 +40,24 @@ async fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &str) ->
 
 const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><style>body{font:16px/1.45 system-ui,sans-serif;max-width:46rem;margin:1.5rem auto;padding:0 1rem;background:#fff;color:#222}@media(prefers-color-scheme:dark){body{background:#16161c;color:#ddd}a{color:#8ab4f8}}input{font:inherit;width:70%;padding:.4rem}.r{margin:1.1rem 0}.u{color:#3a7;font-size:.85em;word-break:break-all}.s{margin:.2rem 0}.e{font-size:.8em;opacity:.7}</style>"#;
 
+/// Is the request's Host header this server, by a loopback name or address?
+/// Anything else (a DNS name that a web page rebound to 127.0.0.1) is refused,
+/// so a site open in the browser can't read search results or use `/fetch`.
+fn host_ok(head: &str, local: std::net::SocketAddr) -> bool {
+    let Some(host) = head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
+    }) else {
+        return false;
+    };
+    let port = local.port();
+    let names = ["127.0.0.1".to_string(), "localhost".to_string(), "[::1]".to_string(), match local.ip() {
+        std::net::IpAddr::V4(a) => a.to_string(),
+        std::net::IpAddr::V6(a) => format!("[{a}]"),
+    }];
+    names.iter().any(|n| host == format!("{n}:{port}") || (port == 80 && host == *n))
+}
+
 async fn handle(search: Arc<Search>, mut sock: TcpStream) -> anyhow::Result<()> {
     let mut buf = vec![0u8; 8192];
     let mut n = 0;
@@ -54,6 +72,9 @@ async fn handle(search: Arc<Search>, mut sock: TcpStream) -> anyhow::Result<()> 
         }
     }
     let head = String::from_utf8_lossy(&buf[..n]);
+    if !host_ok(&head, sock.local_addr()?) {
+        return Ok(respond(&mut sock, "403 Forbidden", "text/plain", "Host must be 127.0.0.1, localhost or [::1] with this port\n").await?);
+    }
     let line = head.lines().next().unwrap_or("");
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
@@ -136,4 +157,48 @@ async fn handle(search: Arc<Search>, mut sock: TcpStream) -> anyhow::Result<()> 
         _ => respond(&mut sock, "404 Not Found", "text/plain", "not found\n").await?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_header_must_be_loopback_with_port() {
+        let local: std::net::SocketAddr = "127.0.0.1:8484".parse().unwrap();
+        let req = |h: &str| format!("GET /search?q=x HTTP/1.1\r\n{h}\r\nAccept: */*\r\n\r\n");
+        for h in ["Host: 127.0.0.1:8484", "host: localhost:8484", "HOST: [::1]:8484", "Host: LOCALHOST:8484"] {
+            assert!(host_ok(&req(h), local), "{h}");
+        }
+        for h in ["Host: evil.example:8484", "Host: 127.0.0.1.nip.io:8484", "Host: localhost:8485", "Host: localhost", "X-Host: localhost:8484", "Host: localhost:8484.evil.example"] {
+            assert!(!host_ok(&req(h), local), "{h}");
+        }
+        assert!(!host_ok("GET / HTTP/1.0\r\n\r\n", local));
+        let v6: std::net::SocketAddr = "[::1]:80".parse().unwrap();
+        assert!(host_ok(&req("Host: localhost"), v6));
+    }
+
+    #[tokio::test]
+    async fn rebound_host_gets_403() {
+        let search = Arc::new(Search::new(crate::Config::default()).unwrap());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = l.accept().await {
+                let s = search.clone();
+                tokio::spawn(async move {
+                    let _ = handle(s, sock).await;
+                });
+            }
+        });
+        let ask = |host: String| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(ask(format!("attacker.example:{}", addr.port())).await.starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("localhost:{}", addr.port())).await.starts_with("HTTP/1.1 200"));
+    }
 }

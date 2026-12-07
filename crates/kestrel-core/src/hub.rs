@@ -112,7 +112,7 @@ pub async fn search_ollama(query: &str) -> Result<Vec<LibraryModel>> {
 }
 
 pub async fn ollama_tags(model: &str) -> Result<Vec<LibraryTag>> {
-    anyhow::ensure!(model.chars().all(|c| c.is_alphanumeric() || "._-/".contains(c)), "bad model name");
+    anyhow::ensure!(crate::fetch::valid_ollama_repo(model), "bad model name");
     let url = format!("https://ollama.com/library/{model}/tags");
     let html = http().get(url).send().await?.error_for_status()?.text().await?;
     Ok(parse_library_tags(&html))
@@ -199,7 +199,7 @@ pub fn group_quants(repo: &str, files: &[(String, u64)]) -> HfQuants {
 }
 
 pub async fn hf_quants(repo: &str) -> Result<HfQuants> {
-    anyhow::ensure!(repo.split('/').count() == 2 && !repo.contains(".."), "repo must be user/name");
+    anyhow::ensure!(crate::fetch::valid_hf_repo(repo), "repo must be user/name");
     #[derive(Deserialize)]
     struct F {
         path: String,

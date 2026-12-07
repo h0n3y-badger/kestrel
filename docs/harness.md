@@ -157,14 +157,22 @@ A chat can have a workspace folder (composer chip / Controls panel). Relative
 paths and shell commands start there, its `AGENTS.md` goes into the prompt, and
 in a mode with `shell_writable` (code) the sandbox binds it read-write when it
 is inside the write allowlist ("Allow writes here" adds it). Everything else
-stays read-only, the network stays off, every command is still approved, and
-inside the workspace:
+stays read-only, your home is hidden behind a size-limited tmpfs (only
+toolchain dirs such as `~/.cargo`, `~/.rustup`, `~/.npm`, git's global config
+and the workspace are bound in: `ShellConfig::home_visible`), the network stays off,
+user namespaces are disabled, every command is still approved (unless a
+permission mode answers for you), and inside the workspace:
 
-* denylisted files (`.env`, keys) stay masked; a denylisted path that doesn't
-  exist yet can't be created (its parent is re-bound read-only, or the
-  workspace refused if it is that parent);
-* `.git` stays read-only: hooks or config (`core.hooksPath`, `core.fsmonitor`)
-  written there would run outside the sandbox the next time you use git.
+* denylisted files (`.env`, keys) stay masked, also deep in the tree (the scan
+  is bounded and fails closed); a denylisted path that doesn't exist yet can't
+  be created (its parent is re-bound read-only, or the workspace refused if it
+  is that parent);
+* every `.git` (and `gitdir:` file) stays read-only, and a `.git` the command
+  creates is renamed to `.git-kestrel-blocked` afterwards: hooks or config
+  (`core.hooksPath`, `core.fsmonitor`) there would run outside the sandbox the
+  next time you use git;
+* after the command Kestrel reports changed exec-surface files (`build.rs`,
+  `Makefile`, `package.json`, `.envrc`, `.vscode/`, …) in the tool result.
 
 Other files the model writes (build scripts, `Makefile`, `package.json`
 scripts) run when *you* build: the same trust as any code an assistant writes.

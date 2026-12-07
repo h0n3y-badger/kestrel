@@ -41,6 +41,9 @@ pub struct Fetcher {
     guard_names: bool,
     max_bytes: usize,
     cache: Ttl<Full>,
+    /// Pages whose HTML could not be parsed in time, so asking again doesn't
+    /// start another (unstoppable) parse.
+    failed: Ttl<String>,
 }
 
 impl Fetcher {
@@ -51,6 +54,7 @@ impl Fetcher {
             guard_names: net::proxy_name_guard(cfg),
             max_bytes: cfg.fetch_max_bytes,
             cache: Ttl::new(32, Duration::from_secs(600)),
+            failed: Ttl::new(64, Duration::from_secs(600)),
         })
     }
 
@@ -68,7 +72,10 @@ impl Fetcher {
         let full = match self.cache.get(&key) {
             Some(f) => f,
             None => {
-                let f = self.download(u, links).await?;
+                if let Some(msg) = self.failed.get(&key) {
+                    bail!("{msg}");
+                }
+                let f = self.download(u, links, &key).await?;
                 self.cache.put(key, f.clone());
                 f
             }
@@ -111,7 +118,7 @@ impl Fetcher {
         })
     }
 
-    async fn download(&self, u: url::Url, links: bool) -> Result<Full> {
+    async fn download(&self, u: url::Url, links: bool, key: &str) -> Result<Full> {
         let client = self.client.read().unwrap().clone();
         let mut u = u;
         let mut redirects = 0;
@@ -176,14 +183,19 @@ impl Fetcher {
         let text = decode(&body, &ct);
         let is_html = kind.contains("html") || (kind.is_empty() && text.trim_start().starts_with('<'));
         if is_html {
-            // Parsing a few MB of HTML takes tens of ms (and a hostile, deeply nested page
-            // far longer: html5ever is quadratic in nesting depth), so keep it off the
-            // async workers and give up on pages that take too long.
+            // Parsing a few MB of HTML takes tens of ms, so keep it off the async
+            // workers. extract() cuts hostile deep nesting (html5ever is quadratic
+            // in it) before parsing; the timeout is a backstop, and since it can't
+            // stop the blocking parse, a failure is remembered for the cache TTL.
             let base = final_url.clone();
             let job = tokio::task::spawn_blocking(move || extract::extract(&text, Some(&base), links));
+            let fail = |msg: String| {
+                self.failed.put(key.to_string(), msg.clone());
+                anyhow::anyhow!(msg)
+            };
             let e = match tokio::time::timeout(Duration::from_secs(5), job).await {
-                Ok(r) => r.map_err(|e| anyhow::anyhow!("reading {final_url} failed: {e}"))?,
-                Err(_) => bail!("{final_url} is too complex to read (HTML parsing took over 5 s)"),
+                Ok(r) => r.map_err(|e| fail(format!("reading {final_url} failed: {e}")))?,
+                Err(_) => return Err(fail(format!("{final_url} is too complex to read (HTML parsing took over 5 s)"))),
             };
             Ok(Full { url: final_url.to_string(), title: e.title, content_type: kind, text: e.text, links: e.links })
         } else {
@@ -305,6 +317,39 @@ fn root_cause(e: &(dyn std::error::Error + 'static)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One-shot HTTP server on 127.0.0.1 answering every request with `body`.
+    pub(crate) async fn serve_once(body: String) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_page_is_cut_quickly() {
+        let page = format!("<html><body><p>Start of the page.</p>{}deep{}</body></html>", "<div>".repeat(200_000), "</div>".repeat(200_000));
+        let addr = serve_once(page).await;
+        let cfg = Config { allow_private_fetch: true, ..Config::default() };
+        let f = Fetcher::new(&cfg, 0).unwrap();
+        let t = std::time::Instant::now();
+        let p = f.fetch(&format!("http://{addr}/"), 0, 2000, false, None).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+        assert!(p.text.starts_with("Start of the page."), "{}", p.text);
+        assert!(p.text.contains("nested too deeply"), "{}", p.text);
+    }
 
     #[test]
     fn focus_picks_relevant_passages() {

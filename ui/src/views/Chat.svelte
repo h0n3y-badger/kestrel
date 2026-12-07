@@ -10,7 +10,7 @@
   import { app, refreshModels, toast, isLlama, savePref } from '../lib/state.svelte.js';
   import { chatStore, loadChats, askDelete } from '../lib/chats.svelte.js';
   import { itemsFromMessages, applyEvent } from '../lib/transcript.js';
-  import { renderMarkdown } from '../lib/markdown.js';
+  import { codeSource, renderMarkdown } from '../lib/markdown.js';
   import { inherited } from '../lib/overrides.js';
   import { effectiveMode } from '../lib/harness.js';
   import { gb, when } from '../lib/format.js';
@@ -24,6 +24,7 @@
   import ControlsPanel from './ControlsPanel.svelte';
   import ToolsMenu from './ToolsMenu.svelte';
   import ModeMenu from './ModeMenu.svelte';
+  import PermissionsMenu from './PermissionsMenu.svelte';
   import WorkspaceChip from './WorkspaceChip.svelte';
   import ModelSettingsDialog from './ModelSettingsDialog.svelte';
 
@@ -60,7 +61,7 @@
   let modelShort = $derived(current?.chat.model.split('/').pop() ?? '');
   let blank = $derived(!!current && !stored.length && !live.length && !running);
   // Things set in the Controls panel (mode, tools and think have their own buttons).
-  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => !['tools', 'think', 'mode'].includes(k)).length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
+  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => !['tools', 'think', 'mode', 'permissions'].includes(k)).length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
   let mode = $derived(current ? effectiveMode(current.chat, app.settings, app.modes) : null);
 
   // Context meter: live/chat_context numbers; else the last reply's stats.
@@ -395,13 +396,19 @@
     setTimeout(() => copied === key && (copied = ''), 1500);
   }
 
-  // Copy buttons on code blocks (rendered markdown).
+  // Copy buttons on code blocks (rendered markdown). Copies the block's source
+  // text kept by the renderer, never the DOM: rendered text can differ from what
+  // the clipboard would get (hidden spans, look-alike markup).
   function transcriptClick(e) {
     const b = e.target.closest?.('button.codecopy');
     if (!b) return;
-    const code = b.closest('.codeblock')?.querySelector('pre');
-    if (!code) return;
-    copy(code.textContent, 'code');
+    const text = codeSource(b.dataset.code ?? '');
+    if (text === undefined) {
+      b.textContent = 'Copy failed';
+      setTimeout(() => (b.textContent = 'Copy'), 1500);
+      return;
+    }
+    copy(text, 'code');
     b.textContent = 'Copied';
     setTimeout(() => (b.textContent = 'Copy'), 1500);
   }
@@ -616,6 +623,7 @@
           <textarea bind:this={composer} rows="1" placeholder="Message {modelShort}" bind:value={input} onkeydown={keydown}></textarea>
           <div class="bar row">
             <ModeMenu chat={current.chat} onoverrides={setOverrides} />
+            <PermissionsMenu chat={current.chat} onoverrides={setOverrides} />
             <ToolsMenu chat={current.chat} {mode} {modelInfo} onoverrides={setOverrides} />
             <WorkspaceChip chat={current.chat} {mode} onoverrides={setOverrides} />
             {#if thinkValues}

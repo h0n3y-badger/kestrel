@@ -16,6 +16,7 @@ pub mod hub;
 pub mod library;
 pub mod llamacpp;
 pub mod mcp;
+pub mod permissions;
 pub mod ollama;
 pub mod runtime;
 pub mod sandbox;

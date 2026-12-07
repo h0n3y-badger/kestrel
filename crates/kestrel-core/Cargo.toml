@@ -12,6 +12,7 @@ dirs.workspace = true
 flate2 = "1"
 futures-util.workspace = true
 globset.workspace = true
+jess = { path = "../jess" }
 kestrel-search = { path = "../kestrel-search" }
 libc.workspace = true
 ignore.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "jess"
+description = "Safety model for Kestrel's auto mode: hard rules plus a tiny trained classifier"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

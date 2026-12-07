@@ -67,7 +67,97 @@ pub const DEFAULT_DENY: &[&str] = &[
 /// Kestrel's data dir (HF token, database) and the Hugging Face home (CLI token,
 /// stored_tokens). Directories, so the shell sandbox masks them with a tmpfs.
 /// The actual locations (XDG/HF env overrides) are added by `hf_auth::protected_paths`.
-pub const ALWAYS_DENY: &[&str] = &["~/.local/share/kestrel", "~/.cache/huggingface"];
+pub const ALWAYS_DENY: &[&str] = &[
+    "~/.local/share/kestrel",
+    "~/.local/share/kestrel-*",
+    "~/.local/share/dev.kestrel.app",
+    "~/.cache/huggingface",
+    // Secret stores: the user's own list can add to these but not drop them
+    // (a saved list predates every entry added later).
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.config/age",
+    "~/.password-store",
+    "~/.local/share/keyrings",
+    "~/.local/share/kwalletd",
+    "~/.config/keepassxc",
+    "**/*.kdbx",
+    "~/.netrc",
+    "~/.git-credentials",
+    "~/.config/gh",
+    "~/.config/hub",
+    "~/.aws",
+    "~/.azure",
+    "~/.config/gcloud",
+    "~/.kube",
+    "~/.docker/config.json",
+    "~/.config/containers/auth.json",
+    "~/.config/rclone",
+    "~/.cargo/credentials",
+    "~/.cargo/credentials.toml",
+    "~/.npmrc",
+    "~/.pypirc",
+    "~/.gem/credentials",
+    "~/.local/share/mkcert",
+    "~/.android/adbkey",
+    "~/.minisign",
+    "~/.claude",
+    "~/.claude.json",
+    "~/.config/opencode",
+    "~/.local/share/opencode",
+    // Flatpak apps' data (browsers, messengers, password managers, launchers
+    // with account tokens), browser profiles, messengers, game launchers.
+    "~/.var/app",
+    "~/.mozilla",
+    "~/.librewolf",
+    "~/.floorp",
+    "~/.waterfox",
+    "~/.zen",
+    "~/.thunderbird",
+    "~/.config/chromium",
+    "~/.config/google-chrome*",
+    "~/.config/BraveSoftware",
+    "~/.config/vivaldi",
+    "~/.config/microsoft-edge*",
+    "~/.config/net.imput.helium",
+    "~/.local/share/epiphany",
+    "~/.local/share/falkon",
+    "~/.local/share/torbrowser",
+    "~/.config/discord",
+    "~/.config/legcord",
+    "~/.config/Signal",
+    "~/.config/Element",
+    "~/.local/share/TelegramDesktop",
+    "~/.local/share/dino",
+    "~/.local/share/PrismLauncher/accounts.json",
+    "~/.local/share/Steam/config",
+    "~/.i2pd",
+    // Shell and REPL history (commands with tokens typed inline).
+    "~/.*_history",
+    "~/.local/share/fish/fish_history",
+    "~/.lesshst",
+    "~/.viminfo",
+    // Keys by name, anywhere.
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/.env",
+    "**/.env.*",
+    // Other processes' environment, command lines, memory and root.
+    "/proc/*/environ",
+    "/proc/*/cmdline",
+    "/proc/*/mem",
+    "/proc/*/root",
+    "/proc/*/map_files",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/doas.conf",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -103,6 +193,17 @@ pub fn expand_home(p: &str, home: &Path) -> PathBuf {
     } else {
         PathBuf::from(p)
     }
+}
+
+/// A `.git` directory or gitdir file (or one the sandbox renamed) on the path.
+fn git_component(p: &Path) -> Option<String> {
+    p.components().find_map(|c| match c {
+        Component::Normal(n) => {
+            let n = n.to_string_lossy();
+            (n == ".git" || n.starts_with(".git-kestrel-blocked")).then(|| n.into_owned())
+        }
+        _ => None,
+    })
 }
 
 /// Make absolute and remove `.`/`..` without touching the filesystem.
@@ -232,6 +333,12 @@ impl Policy {
         if canon.is_dir() {
             bail!("{} is a directory", canon.display());
         }
+        // Repositories: git runs hooks and config (core.hooksPath, core.fsmonitor,
+        // aliases) outside any sandbox, so no tool writes there, in any mode.
+        let given = lexical_normalize(&expand_home(raw, &self.home), cwd);
+        if let Some(c) = [&given, &canon].iter().find_map(|p| git_component(p)) {
+            bail!("write refused: {} is inside a git repository's {c} (hooks and config there run outside the sandbox)", canon.display());
+        }
         let inside = self.write_allow.iter().any(|dir| {
             let dir = resolve(dir).unwrap_or_else(|_| dir.clone());
             canon.starts_with(&dir) && canon != dir
@@ -338,5 +445,50 @@ mod tests {
         assert!(p.check_write("~/work", &home).is_err());
         let none = policy(&home, &[]);
         assert!(none.check_write("~/work/a.txt", &home).is_err());
+    }
+
+    #[test]
+    fn writes_into_repositories_are_refused_in_any_form() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let ws = home.join("work");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::os::unix::fs::symlink("../.git/config", ws.join("docs/notes.md")).unwrap();
+        std::os::unix::fs::symlink(".git", ws.join("g")).unwrap();
+        let p = policy(&home, &["~/work"]);
+        for raw in [".git/config", ".git/hooks/pre-commit", "docs/notes.md", "g/hooks/post-checkout", "docs/../.git/config", "sub/.git/config", ".git-kestrel-blocked/config"] {
+            let e = p.check_write(raw, &ws).unwrap_err().to_string();
+            assert!(e.contains("git repository"), "{raw}: {e}");
+        }
+        assert!(p.check_write("src/main.rs", &ws).is_ok());
+        assert!(p.check_write(".gitignore", &ws).is_ok());
+    }
+
+    #[test]
+    fn secret_stores_denied_even_with_an_empty_list() {
+        let t = tempfile::tempdir().unwrap();
+        let h = t.path().canonicalize().unwrap();
+        let p = Policy::with_home(&PolicyConfig { read_deny: vec![], write_allow: vec![] }, h.clone()).unwrap();
+        for raw in [
+            "~/.ssh/id_ed25519",
+            "~/.var/app/io.gitlab.librewolf-community/.librewolf/x/cookies.sqlite",
+            "~/.var/app/org.signal.Signal/config/Signal/config.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+            "~/.local/share/kwalletd/kdewallet.kwl",
+            "~/.cargo/credentials.toml",
+            "~/.local/share/PrismLauncher/accounts.json",
+            "~/.local/share/kestrel-dev/hf_token",
+            "~/proj/.env",
+            "~/proj/certs/server.key",
+            "/proc/1/environ",
+            "/proc/self/root/etc/hostname",
+        ] {
+            assert!(p.check_read(raw, &h).is_err(), "{raw}");
+        }
+        assert!(p.check_read("~/proj/src/main.rs", &h).is_ok());
+        assert!(p.check_read("~/.config/hypr/hyprland.conf", &h).is_ok());
     }
 }

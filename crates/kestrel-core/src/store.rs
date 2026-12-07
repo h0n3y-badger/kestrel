@@ -177,11 +177,20 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        // The database holds every chat and the audit log (commands, written
+        // files, what the model read): the user's alone, whatever the umask.
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let c = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         c.execute_batch(SCHEMA)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
         migrate(&c)?;
         Ok(Self { db: Mutex::new(c) })
     }

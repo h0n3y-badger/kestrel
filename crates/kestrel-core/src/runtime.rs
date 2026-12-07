@@ -234,12 +234,11 @@ fn candidates(s: &AppSettings) -> Vec<Candidate> {
             add(c);
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&path) {
-            let p = d.join("llama-server");
-            let label = format!("llama-server on PATH ({})", d.display());
-            add(plain(p, label, "path"));
-        }
+    // Absolute entries only: an empty or relative one means the current directory.
+    for d in crate::llamacpp::path_dirs() {
+        let p = d.join("llama-server");
+        let label = format!("llama-server on PATH ({})", d.display());
+        add(plain(p, label, "path"));
     }
     // Ollama's copy: the base folder is CPU-only; each backend folder is its own runtime.
     let ollama = PathBuf::from("/usr/lib/ollama");
@@ -290,16 +289,16 @@ static PROBES: Mutex<Option<HashMap<ProbeKey, (SystemTime, Probe)>>> = Mutex::ne
 async fn run_probe(server: &Path, workdir: Option<&Path>, args: &[&str]) -> Result<String> {
     let mut cmd = tokio::process::Command::new(server);
     cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    if let Some(d) = workdir.or(server.parent()) {
-        cmd.current_dir(d);
-        // Ollama's copy and older builds find their libggml next to themselves.
-        let mut ld = d.as_os_str().to_owned();
-        if let Some(p) = server.parent() {
-            ld.push(":");
-            ld.push(p);
-        }
-        cmd.env("LD_LIBRARY_PATH", ld);
-    }
+    // Never Kestrel's own cwd: ggml dlopens backends from the current directory.
+    let d = match workdir {
+        Some(w) if w.is_absolute() => w.to_path_buf(),
+        _ => crate::llamacpp::launch_dir(server.parent().filter(|p| p.is_absolute()), server),
+    };
+    cmd.current_dir(&d);
+    // Ollama's copy and older builds find their libggml next to themselves.
+    let mut ld: Vec<&Path> = vec![&d];
+    ld.extend(server.parent());
+    cmd.env("LD_LIBRARY_PATH", crate::llamacpp::ld_library_path(&ld));
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.context("timed out")??;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
 }

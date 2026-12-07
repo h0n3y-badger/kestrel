@@ -48,8 +48,10 @@ model writes into its thinking or as text still run. Added tools: `edit_file`
 (`~/.ssh`, `~/.config/age`, browser profiles, `.env` files, ...); writes only
 inside allowlisted folders, each approved in a dialog showing path and diff;
 shell commands approved one by one and run in a bubblewrap sandbox (read-only
-filesystem, no network, time and output limits, never doas/sudo). No "approve
-all". Every call is in a viewable audit log.
+filesystem, home hidden, repositories read-only, no network, time and output
+limits, never doas/sudo). Permission modes: normal asks every time, auto lets
+the embedded [jess](crates/jess) safety model answer the routine and the
+dangerous, unbound says yes. Every call is in a viewable audit log.
 
 **Web search and MCP.** Built-in `web_search` / `web_fetch` from
 `kestrel-search`, a small Rust metasearch engine (DuckDuckGo Lite + Bing +

@@ -62,12 +62,19 @@ around that wall would mean defeating a bot check, which kestrel-search doesn't 
     each name up itself before the request and before every redirect (which it
     then follows itself), and refuses it if *any* address is private or if the
     name doesn't resolve on this computer. `.i2p` names are let through.
-    Remaining gap: a name that resolves differently on the proxy's side
-    (split-horizon DNS, or DNS rebinding between the two lookups).
-  - **Tor** ("This proxy is Tor" ticked): no local lookup, on purpose; it would
-    send every fetched name to your normal DNS. Tor exits refuse private
-    addresses by default, and anything an exit could reach is on its network,
-    not yours. Literal addresses and local names are still refused.
+    With a `socks5://` proxy (local DNS) the connection then goes to the
+    address the public-only resolver checked. Remaining gap with an HTTP
+    proxy or a non-Tor `socks5h://` one: the proxy looks the name up again,
+    so a name that resolves differently on the proxy's side (split-horizon
+    DNS, or DNS rebinding between the two lookups) can still reach a private
+    address the proxy can see. HTTPS through a proxy can't be pinned to the
+    checked IP (the proxy needs the name for CONNECT, TLS for the certificate).
+  - **Tor** ("This proxy is Tor" ticked on a `socks5h://` proxy): no local
+    lookup, on purpose; it would send every fetched name to your normal DNS.
+    Tor exits refuse private addresses by default, and anything an exit could
+    reach is on its network, not yours. Literal addresses and local names are
+    still refused. Ticking the box on an HTTP or plain `socks5://` proxy does
+    not turn the name check off.
 - **Approval for URLs the model wrote.** By default `web_fetch` asks first
   unless the URL appeared in a search result, a fetched page's links, or one of
   your messages. A model steered by a malicious page could otherwise send data
@@ -137,6 +144,11 @@ tool-capable models as `server__tool`.
   connected. Changing a server's settings reconnects it.
 
 Command servers run as your user, outside the shell sandbox. Add only servers you trust.
+They inherit only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`,
+`LC_*`, `TERM`, `TMPDIR` and `XDG_*` from Kestrel, plus the variables set in the
+server's own env (add `DISPLAY`, API keys and the like there). HTTP servers'
+redirects are not followed (the configured headers would go along), and a
+message over 8 MiB fails the server.
 
 ## Standalone use
 
@@ -151,7 +163,9 @@ kestrel-search fetch https://tokio.rs --query "what is tokio"
 `serve` answers `/search?q=…&format=json` in SearXNG's response shape (`url`,
 `title`, `content`, `engines`, `unresponsive_engines`), so SearXNG clients can
 point at it unchanged. It also serves a plain results page, `/fetch?url=…`, and
-`/healthz`. Configuration lives in `~/.config/kestrel-search/config.json`; print
+`/healthz`. It has no authentication, so it answers only requests whose `Host`
+is `127.0.0.1`, `localhost` or `[::1]` (or the listen address) with its port:
+a web page can't reach it through a DNS name rebound to 127.0.0.1. Configuration lives in `~/.config/kestrel-search/config.json`; print
 the defaults with `kestrel-search --print-config`.
 
 ## Tests

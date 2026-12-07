@@ -7,6 +7,7 @@ pub mod find;
 pub mod fs;
 pub mod memory;
 pub mod policy;
+pub mod safeio;
 
 use serde_json::{Value, json};
 

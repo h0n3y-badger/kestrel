@@ -39,11 +39,45 @@ pub fn find_server(configured: &str) -> Option<PathBuf> {
     if let Some(h) = dirs::home_dir() {
         cands.push(h.join(".local/opt/llama.cpp-kestrel/bin/llama-server"));
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        cands.extend(std::env::split_paths(&path).map(|d| d.join("llama-server")));
-    }
+    cands.extend(path_dirs().into_iter().map(|d| d.join("llama-server")));
     cands.push(PathBuf::from("/usr/lib/ollama/llama-server"));
     cands.into_iter().find(|p| p.is_file())
+}
+
+/// The absolute directories on PATH. Empty and relative entries are dropped:
+/// they name the current directory, which may be a workspace the model writes.
+pub fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| absolute_dirs(&p)).unwrap_or_default()
+}
+
+fn absolute_dirs(path: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path).filter(|d| d.is_absolute()).collect()
+}
+
+/// Directory to start a llama.cpp binary in. ggml's dynamic backend loader
+/// dlopens `libggml-*.so` from the current directory too, so this is never
+/// Kestrel's own cwd: the candidate's workdir, else the backend subfolder,
+/// else the binary's own directory, else `/`.
+pub fn launch_dir(workdir: Option<&Path>, bin: &Path) -> PathBuf {
+    if let Some(d) = workdir.filter(|d| d.is_absolute()) {
+        return d.to_path_buf();
+    }
+    if let Some(d) = backend_dir(bin).filter(|d| d.is_absolute()) {
+        return d;
+    }
+    let abs = if bin.is_absolute() { bin.to_path_buf() } else { bin.canonicalize().unwrap_or_default() };
+    match abs.parent() {
+        Some(d) if d.is_absolute() => d.to_path_buf(),
+        _ => PathBuf::from("/"),
+    }
+}
+
+/// `dir` followed by the inherited LD_LIBRARY_PATH, without empty entries
+/// (an empty entry makes the dynamic linker search the current directory).
+pub fn ld_library_path(dirs: &[&Path]) -> std::ffi::OsString {
+    let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let all: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).chain(std::env::split_paths(&inherited)).filter(|d| d.is_absolute()).collect();
+    std::env::join_paths(all).unwrap_or_default()
 }
 
 /// Working directory for a llama.cpp binary. ggml looks for its GPU backend
@@ -309,9 +343,7 @@ pub async fn fit_plan(fit_tool: &Path, spec: &LoadSpec) -> Result<FitPlan> {
         let mut cmd = Command::new(fit_tool);
         cmd.args(&args).stdin(Stdio::null()).kill_on_drop(true);
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
-        if let Some(d) = spec.workdir.clone().or_else(|| backend_dir(fit_tool)) {
-            cmd.current_dir(d);
-        }
+        cmd.current_dir(launch_dir(spec.workdir.as_deref(), fit_tool));
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .context("llama-fit-params timed out")??;
@@ -858,19 +890,10 @@ impl Manager {
                 cmd.env_remove(k);
             }
         }
-        if let Some(d) = spec.workdir.clone().or_else(|| backend_dir(bin)) {
-            cmd.current_dir(d);
-        }
+        cmd.current_dir(launch_dir(spec.workdir.as_deref(), bin));
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
-        if let Some(dir) = bin.parent() {
-            // Ollama's copy finds its libggml next to it.
-            let mut ld = dir.as_os_str().to_owned();
-            if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
-                ld.push(":");
-                ld.push(old);
-            }
-            cmd.env("LD_LIBRARY_PATH", ld);
-        }
+        // Ollama's copy finds its libggml next to it.
+        cmd.env("LD_LIBRARY_PATH", ld_library_path(&bin.parent().into_iter().collect::<Vec<_>>()));
         #[cfg(target_os = "linux")]
         unsafe {
             // Die with the app.
@@ -1024,6 +1047,38 @@ pub fn parse_keep(s: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_search_skips_cwd_entries() {
+        let p = std::ffi::OsString::from(":/usr/bin:.:bin::/opt/x/bin:");
+        assert_eq!(absolute_dirs(&p), vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/x/bin")]);
+    }
+
+    #[test]
+    fn launch_dir_is_never_the_inherited_cwd() {
+        let tmp = std::env::temp_dir().join(format!("kestrel-launch-{}", std::process::id()));
+        let bin_dir = tmp.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("llama-server");
+        std::fs::write(&bin, b"").unwrap();
+        // No backends anywhere: the binary's own directory, not Kestrel's cwd.
+        assert_eq!(launch_dir(None, &bin), bin_dir);
+        // An explicit workdir wins.
+        assert_eq!(launch_dir(Some(&tmp), &bin), tmp);
+        // A relative workdir is ignored.
+        assert_eq!(launch_dir(Some(Path::new("rel")), &bin), bin_dir);
+        // A bare relative name that doesn't resolve falls back to /.
+        assert_eq!(launch_dir(None, Path::new("no-such-llama-server-xyz")), PathBuf::from("/"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn ld_library_path_has_no_empty_entries() {
+        let ld = ld_library_path(&[Path::new("/a"), Path::new(""), Path::new("rel")]);
+        let s = ld.to_string_lossy();
+        assert!(s.starts_with("/a"));
+        assert!(!s.split(':').any(|e| e.is_empty() || !e.starts_with('/')), "{s}");
+    }
 
     #[test]
     fn fit_output_parsing() {

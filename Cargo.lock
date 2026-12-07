@@ -1897,6 +1897,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jess"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2095,6 +2103,7 @@ dependencies = [
  "futures-util",
  "globset",
  "ignore",
+ "jess",
  "kestrel-search",
  "libc",
  "nvml-wrapper",

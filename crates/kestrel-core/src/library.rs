@@ -117,8 +117,9 @@ pub fn scan_ollama_store(store: &Path) -> Vec<LocalModel> {
         let Ok(m) = serde_json::from_str::<Value>(&text) else { continue };
         let blob = |media: &str| -> Option<(PathBuf, u64)> {
             m["layers"].as_array()?.iter().find(|l| l["mediaType"] == media).and_then(|l| {
-                let d = l["digest"].as_str()?.replace(':', "-");
-                Some((store.join("blobs").join(d), l["size"].as_u64().unwrap_or(0)))
+                // `sha256:<hex>` only: the digest becomes a path under blobs/.
+                let hex = crate::fetch::sha256_digest(l["digest"].as_str()?)?;
+                Some((store.join("blobs").join(format!("sha256-{hex}")), l["size"].as_u64().unwrap_or(0)))
             })
         };
         let Some((path, size)) = blob("application/vnd.ollama.image.model") else { continue };
@@ -196,14 +197,19 @@ mod tests {
         let m = d.path().join("manifests/registry.ollama.ai/library/qwen3");
         std::fs::create_dir_all(&m).unwrap();
         std::fs::create_dir_all(d.path().join("blobs")).unwrap();
-        std::fs::write(d.path().join("blobs/sha256-aa"), b"GGUF").unwrap();
-        std::fs::write(d.path().join("blobs/sha256-bb"), br#"{"temperature":0.6,"top_k":20}"#).unwrap();
+        std::fs::write(d.path().join("blobs/sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), b"GGUF").unwrap();
+        std::fs::write(d.path().join("blobs/sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), br#"{"temperature":0.6,"top_k":20}"#).unwrap();
         std::fs::write(
             m.join("8b"),
-            r#"{"layers":[{"digest":"sha256:aa","mediaType":"application/vnd.ollama.image.model","size":4},
-                          {"digest":"sha256:bb","mediaType":"application/vnd.ollama.image.params","size":30}]}"#,
+            r#"{"layers":[{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mediaType":"application/vnd.ollama.image.model","size":4},
+                          {"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","mediaType":"application/vnd.ollama.image.params","size":30}]}"#,
         )
         .unwrap();
+        // A digest that isn't sha256:<hex> must not become a path.
+        let evil = d.path().join("manifests/registry.ollama.ai/library/evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(d.path().join("passwd"), b"GGUF").unwrap();
+        std::fs::write(evil.join("1"), r#"{"layers":[{"digest":"sha256:../passwd","mediaType":"application/vnd.ollama.image.model","size":4}]}"#).unwrap();
         let v = scan_ollama_store(d.path());
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id, "ollama/qwen3:8b");

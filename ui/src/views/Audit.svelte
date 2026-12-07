@@ -14,7 +14,7 @@
     clearTimeout(timer);
     timer = setTimeout(load, 200);
   }
-  const cls = { auto: '', approved: 'ok', denied: 'warn', refused: 'bad' };
+  const cls = { auto: '', approved: 'ok', allowed: 'accent', unbound: 'warn', denied: 'warn', blocked: 'bad', refused: 'bad' };
 
   onMount(() => {
     load();

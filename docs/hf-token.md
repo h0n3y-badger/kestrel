@@ -60,7 +60,8 @@ The file tools and the shell sandbox always deny Kestrel's data dir and the HF
 home (`token`, `stored_tokens`), even if your saved deny list predates them,
 using the real paths (XDG/HF env overrides included). They are masked as
 directories (tmpfs), because a bind-mounted file would reappear after an atomic
-save. Stdio MCP servers don't get `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`. But MCP
+save. Stdio MCP servers get only an allowlist of the environment (so no
+`HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`) plus their own configured env. But MCP
 servers run unsandboxed, so a filesystem-type MCP server could still read the
 file: only add MCP servers you trust.
 

@@ -28,12 +28,10 @@ pub fn prepare_edit(policy: &Policy, raw: &str, cwd: &Path, old_text: &str, new_
     // The write_file checks (denylist, write allowlist) come first: no point
     // getting old_text right for a file that can't be written.
     let path = policy.check_write(raw, cwd)?;
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("{} does not exist; edit_file only changes existing files (use write_file to create one)", path.display())
-        }
-        Err(e) => bail!("can't read {}: {e}", path.display()),
+    let bytes = match super::safeio::read_whole(&path, MAX_EDIT_BYTES as u64) {
+        Ok(Some(b)) => b,
+        Ok(None) => bail!("{} does not exist; edit_file only changes existing files (use write_file to create one)", path.display()),
+        Err(e) => bail!("can't read {}: {e:#}", path.display()),
     };
     if bytes.len() > MAX_EDIT_BYTES {
         bail!("{} is too large for edit_file ({} bytes, max {MAX_EDIT_BYTES})", path.display(), bytes.len());

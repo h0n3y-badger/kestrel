@@ -9,7 +9,7 @@
 //! * `marginalia`: Marginalia's public API (small-web results). Off by default (slow).
 
 use crate::Config;
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Selector};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -239,7 +239,7 @@ pub fn parse_ddg(body: &str) -> Parsed {
     if body.contains("anomaly-modal") || body.contains("anomaly.js") {
         return Err(EngineError::blocked("bot check"));
     }
-    let doc = Html::parse_document(body);
+    let doc = crate::extract::parse_document(body);
     let mut out = Vec::new();
     // Each result is a run of <tr>: link row, snippet row, url row. Walk the rows in
     // order and attach a snippet to the latest link.
@@ -307,7 +307,7 @@ pub fn parse_bing(body: &str) -> Parsed {
     static ITEM: LazyLock<Selector> = LazyLock::new(|| sel("li.b_algo"));
     static TITLE: LazyLock<Selector> = LazyLock::new(|| sel("h2 a"));
     static SNIP: LazyLock<Selector> = LazyLock::new(|| sel(".b_caption p, p.b_lineclamp1, p.b_lineclamp2, p.b_lineclamp3, p.b_lineclamp4, .b_algoSlug"));
-    let doc = Html::parse_document(body);
+    let doc = crate::extract::parse_document(body);
     let mut out = Vec::new();
     for li in doc.select(&ITEM) {
         let Some(a) = li.select(&TITLE).next() else { continue };
@@ -358,7 +358,7 @@ pub fn parse_mojeek(body: &str) -> Parsed {
     if looks_like_captcha(body) {
         return Err(EngineError::blocked("captcha"));
     }
-    let doc = Html::parse_document(body);
+    let doc = crate::extract::parse_document(body);
     Ok(doc
         .select(&ITEM)
         .filter_map(|li| {

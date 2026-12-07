@@ -124,8 +124,20 @@ pub fn check_url(u: &url::Url, allow_private: bool) -> std::result::Result<(), S
 /// left alone on purpose: a local lookup would leak every fetched host name to
 /// the local DNS, and Tor exits refuse private addresses by default (anything
 /// they could reach is on the exit's network, not this one).
+///
+/// "Tor" means a `socks5h://` proxy with the Tor box ticked: the box alone
+/// (on an HTTP proxy, or plain `socks5://`) doesn't skip the check, since
+/// such a proxy may well reach this network. (With `socks5://` reqwest
+/// resolves names through the public-only resolver and connects to the
+/// checked address; with an HTTP proxy the proxy resolves the name again, so
+/// a rebinding name can still differ between the check and the request.)
 pub fn proxy_name_guard(cfg: &Config) -> bool {
-    !cfg.allow_private_fetch && !cfg.proxy.is_empty() && !cfg.tor
+    !cfg.allow_private_fetch && !cfg.proxy.is_empty() && !remote_dns_tor(cfg)
+}
+
+/// A Tor SOCKS port that resolves names itself (`socks5h://`, Tor box ticked).
+fn remote_dns_tor(cfg: &Config) -> bool {
+    cfg.tor && reqwest::Url::parse(&cfg.proxy).is_ok_and(|u| u.scheme() == "socks5h")
 }
 
 /// The name check for `proxy_name_guard`: the host must resolve here, and only
@@ -259,6 +271,12 @@ mod tests {
         assert!(!proxy_name_guard(&cfg("socks5h://127.0.0.1:9050", true, false)));
         assert!(!proxy_name_guard(&cfg("", false, false)));
         assert!(!proxy_name_guard(&cfg("http://127.0.0.1:8080", false, true)));
+        // The Tor box only skips the check for a remote-DNS SOCKS proxy.
+        assert!(proxy_name_guard(&cfg("http://127.0.0.1:9050", true, false)));
+        assert!(proxy_name_guard(&cfg("https://proxy.example:9150", true, false)));
+        assert!(proxy_name_guard(&cfg("socks5://127.0.0.1:9050", true, false)));
+        assert!(!proxy_name_guard(&cfg("socks5h://127.0.0.1:9150", true, false)));
+        assert!(proxy_name_guard(&cfg("socks5h://127.0.0.1:1080", false, false)));
     }
 
     #[tokio::test]

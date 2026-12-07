@@ -1439,6 +1439,21 @@ async fn mcp_reconnect(st: State<'_, AppState>, name: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Whether the app window may navigate to `url`: only the app itself. A link in
+/// model output (or anything it renders) must never turn the window into
+/// someone else's page. Links with target=_blank stay inert: no new-window
+/// handler is set, so those requests are denied.
+fn is_app_url(url: &tauri::Url) -> bool {
+    let host = url.host_str();
+    match url.scheme() {
+        "tauri" => host == Some("localhost"),
+        "http" | "https" if host == Some("tauri.localhost") => true,
+        // tauri.conf.json devUrl, for `tauri dev` only.
+        "http" => cfg!(debug_assertions) && host == Some("127.0.0.1") && url.port() == Some(5173),
+        _ => false,
+    }
+}
+
 fn main() {
     let data = match (autotest_name(), std::env::var("KESTREL_DATA_DIR")) {
         (Some(_), Ok(dir)) => std::path::PathBuf::from(dir),
@@ -1447,6 +1462,7 @@ fn main() {
     kestrel_core::hf_auth::set_data_dir(&data);
     let store = Arc::new(Store::open(&data.join("kestrel.db")).expect("opening database"));
     tauri::Builder::default()
+        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("nav-guard").on_navigation(|_, url| is_app_url(url)).build())
         .setup(move |app| {
             let handle = app.handle().clone();
             let downloads = Downloads::new(move |d| {

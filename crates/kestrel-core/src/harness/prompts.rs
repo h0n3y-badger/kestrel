@@ -154,6 +154,9 @@ pub const REPEATED_CALL: &str = "Not run: you keep repeating this exact call, so
 /// Added to every "the user declined …" result.
 pub const DECLINED_SUFFIX: &str = " Don't retry it; continue without it or ask what they'd prefer.";
 
+/// After auto mode refuses a call.
+pub const BLOCKED_SUFFIX: &str = " Don't retry it in another form. Continue without it, or tell the user what you wanted to do and why, so they can do it or switch the chat's permissions.";
+
 /// Stands in for an old tool result dropped from the context.
 pub const ELIDED: &str = "[Earlier tool output removed to save space. Call the tool again only if you still need it.]";
 

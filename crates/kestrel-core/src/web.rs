@@ -58,8 +58,22 @@ pub fn url_key(u: &str) -> String {
     kestrel_search::merge::url_key(u)
 }
 
+/// The key a URL is "seen" under (fetched without asking): the exact URL
+/// with only the fragment dropped and the host lowercased. Scheme, port, path
+/// and every query parameter count, so data can't ride along in a tracking
+/// parameter or a port of a seen URL. (`url_key` is for merging search results.)
+pub fn seen_key(u: &str) -> String {
+    match reqwest::Url::parse(u.trim()) {
+        Ok(mut p) => {
+            p.set_fragment(None);
+            p.to_string()
+        }
+        Err(_) => u.trim().to_string(),
+    }
+}
+
 pub fn seen_set<'a>(texts: impl Iterator<Item = &'a str>) -> HashSet<String> {
-    texts.flat_map(urls_in).map(|u| url_key(&u)).collect()
+    texts.flat_map(urls_in).map(|u| seen_key(&u)).collect()
 }
 
 #[cfg(test)]
@@ -70,5 +84,16 @@ mod tests {
     fn finds_urls() {
         assert_eq!(urls_in("see https://a.com/x. and (http://b.org/y?z=1), done"), vec!["https://a.com/x", "http://b.org/y?z=1"]);
         assert_eq!(url_key("https://www.a.com/x/"), url_key("http://a.com/x#frag"));
+    }
+
+    #[test]
+    fn seen_keys_are_exact() {
+        let seen = seen_set(["see https://evil.example/ and https://docs.rs/tokio#x"].into_iter());
+        assert!(seen.contains(&seen_key("https://evil.example/")));
+        assert!(seen.contains(&seen_key("https://docs.rs/tokio")));
+        assert!(seen.contains(&seen_key("https://DOCS.rs/tokio#other")));
+        for exfil in ["https://evil.example/?utm_content=secret", "https://evil.example:4444/", "http://evil.example/", "https://www.evil.example/", "https://evil.example/?fbclid=x"] {
+            assert!(!seen.contains(&seen_key(exfil)), "{exfil}");
+        }
     }
 }

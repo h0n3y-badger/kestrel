@@ -280,7 +280,10 @@ pub fn workspace(policy: &Policy, raw: &str) -> anyhow::Result<Workspace> {
     let project_file = PROJECT_FILES.iter().find_map(|f| {
         let p = path.join(f);
         let p = policy.check_read(&p.to_string_lossy(), &home).ok()?;
-        let text = std::fs::read_to_string(&p).ok()?;
+        // Capped, regular files only: a symlink to /dev/zero or a FIFO named
+        // AGENTS.md would otherwise hang or exhaust memory on every turn.
+        let (bytes, _) = crate::tools::safeio::read_capped(&p, (PROJECT_FILE_MAX * 4) as u64).ok()??;
+        let text = String::from_utf8_lossy(&bytes);
         let text = text.trim();
         (!text.is_empty()).then(|| (f.to_string(), cap_chars(text, PROJECT_FILE_MAX)))
     });

@@ -78,8 +78,16 @@ pub async fn download(
     progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> Result<()> {
     if job.dest.exists() && job.dest.metadata()?.len() == job.size {
-        progress(job.size);
-        return Ok(());
+        // The right size isn't enough: check the hash when the source gave one,
+        // and download again (replacing the file at the end) if it differs.
+        let same = match &job.sha256 {
+            Some(want) => sha256_file(&job.dest, cancel).await?.eq_ignore_ascii_case(want),
+            None => true,
+        };
+        if same {
+            progress(job.size);
+            return Ok(());
+        }
     }
     if let Some(d) = job.dest.parent() {
         std::fs::create_dir_all(d)?;
@@ -224,6 +232,11 @@ async fn fetch_range(
         };
         let Some(chunk) = next else { break };
         let chunk = chunk?;
+        // Never write past the range (or, unranged, the expected size): a
+        // server sending more would overwrite other chunks or fill the disk.
+        if off - start + chunk.len() as u64 > len {
+            bail!("the server sent more than the expected {len} bytes");
+        }
         file.write_all_at(&chunk, off)?;
         off += chunk.len() as u64;
         progress(have.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64);
@@ -255,6 +268,33 @@ pub async fn sha256_file(p: &Path, cancel: &CancellationToken) -> Result<String>
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     })
     .await?
+}
+
+// ---------- names from users, models and registries ----------
+
+/// One component of a repo name, or a tag: `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`.
+/// Names end up in paths under the models dir, so no `/`, `..` or leading dot.
+pub fn valid_component(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=128).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
+}
+
+/// `org/name` on Hugging Face.
+pub fn valid_hf_repo(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    parts.len() == 2 && parts.iter().all(|p| valid_component(p))
+}
+
+/// `name` or `user/name` in the Ollama library.
+pub fn valid_ollama_repo(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    (1..=2).contains(&parts.len()) && parts.iter().all(|p| valid_component(p))
+}
+
+/// The hex of a `sha256:<64 lowercase hex>` digest.
+pub fn sha256_digest(d: &str) -> Option<&str> {
+    let hex = d.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).then_some(hex)
 }
 
 // ---------- sources ----------
@@ -291,7 +331,7 @@ struct HfLfs {
 /// `hf.co/<org>/<repo>:<QUANT>`: that quant's GGUF (all split parts) plus the
 /// repo's vision projector, if it has one (the smallest-precision F16 one).
 pub async fn plan_hf(http: &reqwest::Client, models_dir: &Path, repo: &str, quant: &str) -> Result<Plan> {
-    anyhow::ensure!(repo.split('/').count() == 2 && !repo.contains(".."), "repo must be org/name");
+    anyhow::ensure!(valid_hf_repo(repo), "repo must be org/name");
     let url = format!("https://huggingface.co/api/models/{repo}/tree/main");
     let resp = crate::hf_auth::send(&url, || http.get(&url).query(&[("recursive", "true")])).await?;
     let files: Vec<HfFile> = crate::hf_auth::check(resp, repo)?.json().await?;
@@ -309,14 +349,16 @@ pub async fn plan_hf(http: &reqwest::Client, models_dir: &Path, repo: &str, quan
     for path in &wanted {
         let f = files.iter().find(|f| &f.path == path).context("file vanished from listing")?;
         anyhow::ensure!(!path.contains(".."), "bad path in repo");
+        // Only the last component is used, and it must be a plain .gguf name.
         let base = path.rsplit('/').next().unwrap_or(path);
-        jobs.push(Job {
-            url: format!("https://huggingface.co/{repo}/resolve/main/{}", urlencode_path(path)),
-            dest: dir.join(base),
-            size: f.lfs.as_ref().map(|l| l.size).unwrap_or(f.size),
-            sha256: f.lfs.as_ref().map(|l| l.oid.clone()),
-            headers: Vec::new(),
-        });
+        anyhow::ensure!(valid_component(base) && base.to_ascii_lowercase().ends_with(".gguf"), "bad file name {base:?} in repo");
+        let sha256 = match &f.lfs {
+            Some(l) => Some(sha256_digest(&format!("sha256:{}", l.oid)).with_context(|| format!("bad checksum {:?} for {base}", l.oid))?.to_string()),
+            None => None,
+        };
+        let size = f.lfs.as_ref().map(|l| l.size).unwrap_or(f.size);
+        anyhow::ensure!(size > 0, "{base} has no size in the listing");
+        jobs.push(Job { url: format!("https://huggingface.co/{repo}/resolve/main/{}", urlencode_path(path)), dest: dir.join(base), size, sha256, headers: Vec::new() });
     }
     let first = q.files.iter().min().unwrap();
     let stem = first.rsplit('/').next().unwrap().trim_end_matches(".gguf");
@@ -349,10 +391,14 @@ fn urlencode_path(p: &str) -> String {
 /// An Ollama library model (`qwen3:8b`, `user/model:tag`) straight from the
 /// registry, without Ollama: the GGUF layer, the projector, and the params.
 pub async fn plan_ollama(http: &reqwest::Client, models_dir: &Path, name: &str) -> Result<Plan> {
+    plan_ollama_at(http, "https://registry.ollama.ai/v2", models_dir, name).await
+}
+
+async fn plan_ollama_at(http: &reqwest::Client, base: &str, models_dir: &Path, name: &str) -> Result<Plan> {
     let (repo, tag) = name.split_once(':').unwrap_or((name, "latest"));
+    // Both end up in paths under the models dir (`qwen3:x/../../..` must not).
+    anyhow::ensure!(valid_ollama_repo(repo) && valid_component(tag), "bad model name {name:?}");
     let repo_path = if repo.contains('/') { repo.to_string() } else { format!("library/{repo}") };
-    anyhow::ensure!(!repo_path.contains("..") && repo_path.split('/').count() == 2, "bad model name");
-    let base = "https://registry.ollama.ai/v2";
     let m: serde_json::Value = http
         .get(format!("{base}/{repo_path}/manifests/{tag}"))
         .header("Accept", "application/vnd.docker.distribution.manifest.v2+json")
@@ -368,29 +414,48 @@ pub async fn plan_ollama(http: &reqwest::Client, models_dir: &Path, name: &str) 
     let mut jobs = Vec::new();
     let mut defaults = None;
     for l in layers {
+        let media = l["mediaType"].as_str().unwrap_or_default();
         let digest = l["digest"].as_str().unwrap_or_default();
         let size = l["size"].as_u64().unwrap_or(0);
-        let sha = digest.strip_prefix("sha256:").map(str::to_string);
+        let wanted = matches!(media, "application/vnd.ollama.image.model" | "application/vnd.ollama.image.projector" | "application/vnd.ollama.image.params");
+        if !wanted {
+            continue;
+        }
+        // Every blob we fetch is checked against its digest, so it must be one.
+        let sha = sha256_digest(digest).with_context(|| format!("bad layer digest {digest:?} in the manifest"))?.to_string();
         let url = format!("{base}/{repo_path}/blobs/{digest}");
-        match l["mediaType"].as_str().unwrap_or_default() {
-            "application/vnd.ollama.image.model" => {
-                jobs.push(Job { url, dest: dir.join(format!("{short}-{tag}.gguf")), size, sha256: sha, headers: vec![] })
-            }
-            "application/vnd.ollama.image.projector" => {
-                jobs.push(Job { url, dest: dir.join(format!("mmproj-{short}-{tag}.gguf")), size, sha256: sha, headers: vec![] })
+        match media {
+            "application/vnd.ollama.image.model" | "application/vnd.ollama.image.projector" => {
+                anyhow::ensure!(size > 0, "layer {digest} has no size in the manifest");
+                let file = if media.ends_with(".model") { format!("{short}-{tag}.gguf") } else { format!("mmproj-{short}-{tag}.gguf") };
+                jobs.push(Job { url, dest: dir.join(file), size, sha256: Some(sha), headers: vec![] })
             }
             "application/vnd.ollama.image.params" => {
-                defaults = http.get(&url).send().await.ok().and_then(|r| r.error_for_status().ok()).map(|r| r.json::<serde_json::Value>());
+                defaults = small_verified_json(http, &url, &sha).await;
             }
             _ => {}
         }
     }
-    let defaults = match defaults {
-        Some(f) => f.await.ok(),
-        None => None,
-    };
     anyhow::ensure!(!jobs.is_empty(), "{name} has no GGUF weights (not a llama.cpp model)");
     Ok(Plan { id: format!("ollama/{repo}/{short}-{tag}"), jobs, defaults })
+}
+
+/// A small JSON blob (≤ 1 MiB) whose sha256 must be `sha`; `None` on any failure.
+async fn small_verified_json(http: &reqwest::Client, url: &str, sha: &str) -> Option<serde_json::Value> {
+    let r = http.get(url).send().await.ok()?.error_for_status().ok()?;
+    if r.content_length().is_some_and(|n| n > 1 << 20) {
+        return None;
+    }
+    let mut body = Vec::new();
+    let mut s = r.bytes_stream();
+    while let Some(c) = s.next().await {
+        body.extend_from_slice(&c.ok()?);
+        if body.len() > 1 << 20 {
+            return None;
+        }
+    }
+    let got: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
+    (got == sha).then(|| serde_json::from_slice(&body).ok()).flatten()
 }
 
 #[cfg(test)]
@@ -400,6 +465,102 @@ mod tests {
     #[test]
     fn encodes_paths() {
         assert_eq!(urlencode_path("a b/Q4_K_M.gguf"), "a%20b/Q4_K_M.gguf");
+    }
+
+    #[test]
+    fn names_and_digests() {
+        for ok in ["qwen3", "8b", "q4_K_M", "Qwen3-8B-GGUF", "v1.5"] {
+            assert!(valid_component(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", ".hidden", "t/../../..", "a b", "x\0", "-rf", &"a".repeat(129)] {
+            assert!(!valid_component(bad), "{bad:?}");
+        }
+        assert!(valid_hf_repo("unsloth/Qwen3-8B-GGUF"));
+        for bad in ["/etc", "a/b/c", "a/..", "a", "a/b?x=1", "a/b#x"] {
+            assert!(!valid_hf_repo(bad), "{bad}");
+        }
+        assert!(valid_ollama_repo("qwen3") && valid_ollama_repo("user/model"));
+        assert!(!valid_ollama_repo("/x") && !valid_ollama_repo("a/b/c"));
+        let hex = "0123456789abcdef".repeat(4);
+        assert_eq!(sha256_digest(&format!("sha256:{hex}")), Some(hex.as_str()));
+        for bad in ["", "sha256:", "sha256:abc", "md5:aa", &format!("sha256:{}", hex.to_uppercase()), "sha256:../../etc/passwd"] {
+            assert!(sha256_digest(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_names_cannot_escape_the_models_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // Rejected before any request (the base URL is unreachable on purpose).
+        for name in ["qwen3:t/../../..", "../x:latest", "/abs:1", "a/b/c:1", "qwen3:", "qwen3:..", "qwen3:.x"] {
+            let e = plan_ollama_at(&client(), "http://127.0.0.1:9/v2", dir.path(), name).await.unwrap_err();
+            assert!(e.to_string().contains("bad model name"), "{name}: {e}");
+        }
+    }
+
+    /// Answers every request with `status` and `body`.
+    async fn fixed_server(status: &'static str, ctype: &'static str, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn ollama_layers_need_sha256_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        for digest in [None, Some("sha256:abc"), Some("sha256:../../../../tmp/x"), Some("md5:00")] {
+            let mut layer = serde_json::json!({"mediaType": "application/vnd.ollama.image.model", "size": 10});
+            if let Some(d) = digest {
+                layer["digest"] = d.into();
+            }
+            let manifest = serde_json::to_vec(&serde_json::json!({"layers": [layer]})).unwrap();
+            let base = fixed_server("200 OK", "application/json", manifest).await;
+            let e = plan_ollama_at(&client(), &base, dir.path(), "qwen3:8b").await.unwrap_err();
+            assert!(e.to_string().contains("bad layer digest"), "{digest:?}: {e}");
+        }
+        let hex = "ab".repeat(32);
+        let manifest = serde_json::to_vec(&serde_json::json!({"layers": [{"mediaType": "application/vnd.ollama.image.model", "size": 10, "digest": format!("sha256:{hex}")}]})).unwrap();
+        let base = fixed_server("200 OK", "application/json", manifest).await;
+        let p = plan_ollama_at(&client(), &base, dir.path(), "qwen3:8b").await.unwrap();
+        assert_eq!(p.jobs[0].sha256.as_deref(), Some(hex.as_str()));
+        assert!(p.jobs[0].dest.starts_with(dir.path().join("ollama/qwen3")));
+    }
+
+    #[tokio::test]
+    async fn existing_file_of_right_size_is_verified() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let sha: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+        let url = range_server(Arc::new(data.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job { url, dest: dir.path().join("m.gguf"), size: 5000, sha256: Some(sha), headers: vec![] };
+        std::fs::write(&job.dest, vec![0u8; 5000]).unwrap(); // right size, wrong bytes
+        download(&client(), &job, 2, &CancellationToken::new(), |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&job.dest).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn unranged_stream_stops_at_the_expected_size() {
+        // Ignores Range, answers 200 with more than the manifest said.
+        let url = fixed_server("200 OK", "application/octet-stream", vec![1u8; 100_000]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job { url: format!("{url}/f"), dest: dir.path().join("m.gguf"), size: 1000, sha256: None, headers: vec![] };
+        let e = download(&client(), &job, 2, &CancellationToken::new(), |_| {}).await.unwrap_err();
+        assert!(e.to_string().contains("more than the expected"), "{e}");
+        assert!(!job.dest.exists());
+        assert_eq!(std::fs::metadata(part_path(&job.dest)).unwrap().len(), 1000);
     }
 
     /// Serves a file with Range support; drops the connection mid-way on the

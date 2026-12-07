@@ -21,7 +21,7 @@ export function itemsFromMessages(messages) {
     } else if (m.role === 'tool') {
       const it = pendingTools.shift();
       // elided: dropped from the model's context; truncated: {shown, total} chars kept.
-      const res = { output: m.content, ok: m.meta?.ok ?? true, decision: m.meta?.decision ?? '', elided: !!m.meta?.elided, truncated: m.meta?.truncated ?? null };
+      const res = { output: m.content, ok: m.meta?.ok ?? true, decision: m.meta?.decision ?? '', reason: m.meta?.reason ?? '', elided: !!m.meta?.elided, truncated: m.meta?.truncated ?? null };
       const steps = m.tool_name === 'update_plan' && Array.isArray(m.meta?.args?.steps) ? m.meta.args.steps : undefined;
       if (it) {
         it.result = res;
@@ -62,7 +62,7 @@ export function applyEvent(items, ev) {
       break;
     case 'tool_result': {
       const it = items.findLast((i) => i.kind === 'tool' && i.callId === ev.call_id);
-      if (it) it.result = { output: ev.output, ok: ev.ok, decision: ev.decision };
+      if (it) it.result = { output: ev.output, ok: ev.ok, decision: ev.decision, reason: ev.reason ?? '' };
       break;
     }
     case 'plan': {

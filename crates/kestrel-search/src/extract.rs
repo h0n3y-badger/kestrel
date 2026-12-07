@@ -10,6 +10,8 @@ pub struct Extracted {
     pub text: String,
     /// (link text, absolute URL), in page order, de-duplicated.
     pub links: Vec<(String, String)>,
+    /// The HTML was cut short before parsing (nested too deeply).
+    pub truncated: bool,
 }
 
 const SKIP: &[&str] = &[
@@ -221,6 +223,120 @@ fn walk_children(el: ElementRef, o: &mut Out, in_pre: bool, header_ok: bool) {
     }
 }
 
+/// Deepest element nesting `extract` will hand to the HTML parser. html5ever
+/// does work proportional to the open-element stack for each tag, so a page
+/// of 100k nested divs takes seconds and a few MB of them minutes (and a
+/// timeout around the parse can't stop it).
+pub const MAX_NESTING: usize = 3000;
+/// Total parser work allowed: the sum, over opening tags, of the nesting depth
+/// at that tag. Real pages stay below a few million.
+const MAX_NESTING_WORK: u64 = 40_000_000;
+
+/// Elements that never stay open (void) or whose end tag is optional and
+/// implied by a sibling: they don't count towards the depth.
+const NO_NEST: &[&[u8]] = &[
+    b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"param", b"source", b"track", b"wbr",
+    b"keygen", b"basefont", b"bgsound", b"frame", b"p", b"li", b"dt", b"dd", b"option", b"optgroup", b"tr", b"td", b"th",
+    b"thead", b"tbody", b"tfoot", b"rp", b"rt", b"rb", b"rtc", b"colgroup", b"html", b"head", b"body",
+];
+
+/// Elements whose content is raw text up to the matching end tag.
+const RAW_TEXT: &[&[u8]] = &[b"script", b"style", b"textarea", b"title", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript"];
+
+fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    hay.get(from..)?.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map(|p| p + from)
+}
+
+/// How many leading bytes of `html` are safe to parse: a cheap, approximate
+/// scan that counts opening against closing tags and stops before the tag that
+/// would push the nesting past [`MAX_NESTING`] (or the total work past a
+/// budget). Returns `html.len()` for ordinary pages. The cut is always at a
+/// `<`, so on a char boundary.
+pub fn nesting_safe_len(html: &str) -> usize {
+    let b = html.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut work = 0u64;
+    // Depth at which an <svg>/<math> opened: inside, `<x/>` really self-closes.
+    let mut foreign: Option<usize> = None;
+    while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
+        let start = i + off;
+        let rest = &b[start + 1..];
+        if rest.starts_with(b"!--") {
+            i = find(b, start + 4, b"-->").map_or(b.len(), |e| e + 3);
+            continue;
+        }
+        if matches!(rest.first(), Some(b'!' | b'?')) {
+            i = find(b, start + 1, b">").map_or(b.len(), |e| e + 1);
+            continue;
+        }
+        let closing = rest.first() == Some(&b'/');
+        let ns = start + 1 + closing as usize;
+        let ne = ns + b[ns..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b':').count();
+        if ne == ns || !b[ns].is_ascii_alphabetic() {
+            i = start + 1; // a literal '<'
+            continue;
+        }
+        let name = &b[ns..ne];
+        // End of the tag, skipping quoted attribute values.
+        let mut j = ne;
+        let mut quote = 0u8;
+        while j < b.len() {
+            let c = b[j];
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let gt = j.min(b.len());
+        let self_closing = gt > ne && b[gt - 1] == b'/';
+        let counted = !NO_NEST.iter().any(|n| name.eq_ignore_ascii_case(n));
+        if closing {
+            if counted {
+                depth = depth.saturating_sub(1);
+                if foreign.is_some_and(|f| depth <= f) {
+                    foreign = None;
+                }
+            }
+        } else if counted && !(self_closing && foreign.is_some()) {
+            if foreign.is_none() && (name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math")) {
+                foreign = Some(depth);
+            }
+            depth += 1;
+            work += depth as u64;
+            if depth > MAX_NESTING || work > MAX_NESTING_WORK {
+                return start;
+            }
+        }
+        if name.eq_ignore_ascii_case(b"plaintext") && !closing {
+            return b.len();
+        }
+        i = (gt + 1).min(b.len());
+        if !closing && RAW_TEXT.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            let mut end = Vec::with_capacity(name.len() + 2);
+            end.extend_from_slice(b"</");
+            end.extend_from_slice(name);
+            i = find(b, i, &end).unwrap_or(b.len());
+        }
+        if i >= b.len() {
+            break;
+        }
+    }
+    b.len()
+}
+
+/// `Html::parse_document` on the part of `html` that is safe to parse (see
+/// [`nesting_safe_len`]); for result pages and anything else untrusted.
+pub fn parse_document(html: &str) -> Html {
+    Html::parse_document(&html[..nesting_safe_len(html)])
+}
+
 fn text_len(el: ElementRef) -> usize {
     el.text().map(|t| t.trim().len()).sum()
 }
@@ -231,7 +347,10 @@ pub fn extract(html: &str, base: Option<&url::Url>, with_links: bool) -> Extract
     static BODY: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
     static MAIN: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(r#"article, main, [role="main"], #content, #main-content, .post-content, .entry-content, #mw-content-text"#).unwrap());
-    let doc = Html::parse_document(html);
+    // Hostile nesting makes html5ever quadratic: parse only the safe prefix.
+    let cut = nesting_safe_len(html);
+    let truncated = cut < html.len();
+    let doc = Html::parse_document(&html[..cut]);
     let title = doc
         .select(&TITLE)
         .next()
@@ -269,7 +388,11 @@ pub fn extract(html: &str, base: Option<&url::Url>, with_links: bool) -> Extract
             text.push('\n');
         }
     }
-    Extracted { title, text: text.trim().to_string(), links: o.links }
+    let mut text = text.trim().to_string();
+    if truncated {
+        text.push_str("\n\n[The rest of this page was not read: its HTML is nested too deeply.]");
+    }
+    Extracted { title, text, links: o.links, truncated }
 }
 
 #[cfg(test)]
@@ -309,6 +432,43 @@ mod tests {
         for w in ["content", "cookies2", "adsense", "shared", "xsidebar", "-", "", "a-ads-b"] {
             assert!(!junk_word(w), "{w}");
         }
+    }
+
+    #[test]
+    fn deep_nesting_is_cut_before_parsing() {
+        let deep = format!("<html><body><p>Intro text.</p>{}x{}</body></html>", "<div>".repeat(200_000), "</div>".repeat(200_000));
+        let t = std::time::Instant::now();
+        let cut = nesting_safe_len(&deep);
+        assert!(cut < deep.len() && cut > 0);
+        assert!(deep[cut..].starts_with("<div>"));
+        let e = extract(&deep, None, false);
+        assert!(e.truncated);
+        assert!(e.text.starts_with("Intro text."), "{}", e.text);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+        // Many separate blocks just under the depth cap: the work budget stops them.
+        let block = format!("{}{}", "<span>".repeat(MAX_NESTING - 10), "</span>".repeat(MAX_NESTING - 10));
+        let wide = block.repeat(300);
+        assert!(nesting_safe_len(&wide) < wide.len());
+        let t = std::time::Instant::now();
+        assert!(extract(&wide, None, false).truncated);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+        // `<div/>` is not self-closing in HTML: it nests.
+        assert!(nesting_safe_len(&"<div/>".repeat(10_000)) < 60_000);
+    }
+
+    #[test]
+    fn ordinary_markup_is_not_cut() {
+        let mut page = String::from("<!DOCTYPE html><html><head><title>t</title><script>for(;;){'<div>'.repeat(9)}</script></head><body>");
+        for _ in 0..5_000 {
+            // Unclosed optional-end and void elements, comments, svg self-closing tags.
+            page.push_str("<ul><li>a<li>b</ul><p>text<br><img src='a>b'><!-- <div><div> --><svg><path d='M0'/><g/></svg><table><tr><td>x</table>");
+        }
+        page.push_str("</body></html>");
+        assert_eq!(nesting_safe_len(&page), page.len());
+        assert!(!extract(&page, None, false).truncated);
+        // A literal '<' and multi-byte text don't confuse it.
+        let s = "a < b, é <3 <div>ü</div>";
+        assert_eq!(nesting_safe_len(s), s.len());
     }
 
     #[test]

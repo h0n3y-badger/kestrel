@@ -124,6 +124,27 @@
   </div>
 {/snippet}
 
+{#if s.permission_mode != null}
+  <div class="card pad col" data-card="permissions">
+    <div class="section-title">Permissions</div>
+    <span class="faint small">Who answers the tool calls that would ask: edits, shell commands, note changes, unlisted web pages, MCP tools that need approval. Each chat can pick its own in the composer.</span>
+    <div class="seg3 perm" role="radiogroup" aria-label="Default permissions">
+      <button class:on={s.permission_mode === 'normal'} role="radio" aria-checked={s.permission_mode === 'normal'} onclick={() => (s.permission_mode = 'normal')}>Normal</button>
+      <button class:on={s.permission_mode === 'auto'} role="radio" aria-checked={s.permission_mode === 'auto'} onclick={() => (s.permission_mode = 'auto')}>Auto</button>
+      <button class:on={s.permission_mode === 'unbound'} role="radio" aria-checked={s.permission_mode === 'unbound'} onclick={() => (s.permission_mode = 'unbound')}>Unbound</button>
+    </div>
+    <span class="faint small">
+      {#if s.permission_mode === 'auto'}
+        jess, Kestrel's built-in safety model (rules plus a small classifier, on the CPU), lets routine calls run, refuses dangerous ones and tells the model why, and asks you about the rest. Note changes always ask. After a web page or MCP result is in the chat it gets stricter. Calls it ran show an “auto” tag with its reason.
+      {:else if s.permission_mode === 'unbound'}
+        <span class="warnline">Every call runs without asking.</span> The path policy, always-denied paths and the shell sandbox (no network, writes only in the workspace) still apply.
+      {:else}
+        Asks you every time, as before.
+      {/if}
+    </span>
+  </div>
+{/if}
+
 {#if !h}
   <div class="card pad faint">This version of the core has no harness settings.</div>
 {:else}
@@ -290,5 +311,8 @@
   .seg3 button.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; box-shadow: inset 0 0 0 1px rgba(250, 178, 131, .35); border-radius: var(--radius-pill); }
   .seg3 .il { color: var(--text-3); font-weight: 400; }
   .seg3 button.on .il { color: inherit; opacity: .7; }
+  .seg3.perm { align-self: flex-start; }
+  .seg3.perm button { padding: 4px 14px; font-size: 13px; }
+  .warnline { color: var(--warn); }
   button.small { display: inline-flex; align-items: center; gap: 5px; }
 </style>

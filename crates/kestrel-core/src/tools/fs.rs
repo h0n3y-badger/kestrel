@@ -5,10 +5,11 @@ use super::policy::Policy;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_READ_BYTES: u64 = 256 * 1024;
+/// Largest file write_file overwrites (its old content goes into the diff).
+pub const MAX_WRITE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LIST: usize = 500;
 const MAX_MATCHES: usize = 200;
 const MAX_SEARCH_FILE: u64 = 2 * 1024 * 1024;
@@ -75,9 +76,7 @@ pub fn read_file(policy: &Policy, raw: &str, cwd: &Path, offset_line: usize, max
     if path.is_dir() {
         bail!("{} is a directory; use list_dir", path.display());
     }
-    let len = std::fs::metadata(&path)?.len();
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)?.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
+    let (bytes, len) = super::safeio::read_capped(&path, MAX_READ_BYTES)?.ok_or_else(|| anyhow::anyhow!("{} does not exist", path.display()))?;
     if is_binary(&bytes) {
         bail!("{} looks like a binary file ({len} bytes)", path.display());
     }
@@ -134,7 +133,7 @@ pub fn search_files(policy: &Policy, raw_root: &str, cwd: &Path, query: &str, is
         if e.metadata().map(|m| m.len() > MAX_SEARCH_FILE).unwrap_or(true) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(p) else { continue };
+        let Ok(Some((bytes, _))) = super::safeio::read_capped(p, MAX_SEARCH_FILE) else { continue };
         if is_binary(&bytes) {
             continue;
         }
@@ -183,7 +182,7 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
 
 pub fn prepare_write(policy: &Policy, raw: &str, cwd: &Path, content: &str) -> Result<PendingWrite> {
     let path = policy.check_write(raw, cwd)?;
-    let old = std::fs::read(&path).ok();
+    let old = super::safeio::read_whole(&path, MAX_WRITE_BYTES)?;
     pending_write(path, old.as_deref(), content)
 }
 
@@ -212,7 +211,7 @@ pub fn commit_write(policy: &Policy, w: &PendingWrite) -> Result<String> {
     if path != w.path {
         bail!("path changed since approval (now resolves to {})", path.display());
     }
-    let now = std::fs::read(&path).ok().map(|b| hash_bytes(&b));
+    let now = super::safeio::read_whole(&path, MAX_WRITE_BYTES)?.map(|b| hash_bytes(&b));
     if now != w.old_hash {
         bail!("{} changed after the diff was shown; not writing", path.display());
     }
@@ -220,12 +219,9 @@ pub fn commit_write(policy: &Policy, w: &PendingWrite) -> Result<String> {
     std::fs::create_dir_all(dir)?;
     // Parent dirs we just created must still resolve inside the allowlist.
     policy.check_write(&path.to_string_lossy(), Path::new("/"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut tmp, w.new_content.as_bytes())?;
-    if let Ok(md) = std::fs::metadata(&path) {
-        std::fs::set_permissions(tmp.path(), md.permissions())?;
-    }
-    tmp.persist(&path)?;
+    // Through the parent directory's handle, refusing symlinks on the way (a
+    // command in the sandboxed shell could swap a directory for a link).
+    super::safeio::write_atomic(&path, w.new_content.as_bytes())?;
     Ok(format!("wrote {} bytes to {}", w.new_content.len(), path.display()))
 }
 

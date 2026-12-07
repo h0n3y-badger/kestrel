@@ -11,9 +11,9 @@
   let a = $derived(argsOf(item.args));
   let isMemory = $derived(item.name === 'search_memory' || item.name === 'read_note' || item.name === 'list_notes');
   let status = $derived(
-    !item.result ? (item.needsApproval ? 'waiting for you' : 'running') : item.result.decision === 'denied' ? 'denied' : item.result.ok ? 'done' : 'refused',
+    !item.result ? (item.needsApproval ? 'waiting for you' : 'running') : item.result.decision === 'denied' ? 'denied' : item.result.decision === 'blocked' ? 'blocked' : item.result.ok ? 'done' : 'refused',
   );
-  let cls = $derived({ done: 'ok', denied: 'warn', refused: 'bad', running: '', 'waiting for you': 'accent' }[status]);
+  let cls = $derived({ done: 'ok', denied: 'warn', blocked: 'bad', refused: 'bad', running: '', 'waiting for you': 'accent' }[status]);
   let summary = $derived.by(() => {
     switch (item.name) {
       case 'search_memory': return `“${a.query ?? ''}”`;
@@ -63,6 +63,7 @@
 {#snippet badges()}
   {#if item.result?.elided}<span class="tag" title="Kept here and in the audit log, but no longer sent to the model to save context">dropped from model context</span>{/if}
   {#if trunc}<span class="tag warn" title="The model saw the first {n(trunc.shown)} of {n(trunc.total)} characters; the full output is in the audit log">truncated: {n(trunc.shown)}/{n(trunc.total)} chars</span>{/if}
+  {#if item.result?.decision === 'allowed'}<span class="tag accent" title="Auto mode ran this without asking: {item.result.reason}">auto</span>{:else if item.result?.decision === 'unbound'}<span class="tag warn" title="Unbound mode: ran without asking">unbound</span>{/if}
 {/snippet}
 
 {#if item.name === 'calculate'}
@@ -110,6 +111,7 @@
         {#if item.result}
           <div><div class="section-title">Result {item.result.decision ? `(${item.result.decision})` : ''}</div><pre>{item.result.output}</pre></div>
         {/if}
+        {#if item.result?.reason}<div class="faint small">auto mode: {item.result.reason}</div>{/if}
         {#if item.lookup}<div class="faint small">search method: {item.lookup.method}</div>{/if}
       </div>
     {/if}

@@ -7,6 +7,7 @@ use crate::context::{self, Item, Ratios};
 use crate::guard::{Budgets, RepetitionDetector, StopReason, ToolCallTracker, ToolCallVerdict, canonical_json};
 use crate::harness::{self, ModeConfig, Section, Workspace, prompts};
 use crate::llamacpp::Manager;
+use crate::permissions::{self, Outcome, PermissionMode};
 use crate::ollama::{ChatRequest, Message, Ollama, ShowResponse, ToolCall};
 use crate::sandbox;
 use crate::settings::{AppSettings, ChatTools, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling, tool_allowed};
@@ -30,7 +31,16 @@ pub enum TurnEvent {
     Thinking { text: String },
     Content { text: String },
     ToolCall { call_id: String, name: String, args: Value, needs_approval: bool },
-    ToolResult { call_id: String, name: String, ok: bool, decision: String, output: String },
+    /// `reason`: why auto mode allowed, refused or asked about the call.
+    ToolResult {
+        call_id: String,
+        name: String,
+        ok: bool,
+        decision: String,
+        output: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     MemoryLookup { call_id: String, kind: String, query: String, method: String, hits: Value },
     /// Search engines hit a captcha / bot check or rate limit and are benched.
     WebBlocked { engines: Vec<String>, message: String },
@@ -117,6 +127,13 @@ struct Ctx<'a> {
     cwd: PathBuf,
     /// Directory the shell may write in (code mode, allowlisted workspace).
     shell_writable: Option<PathBuf>,
+    /// Who answers calls that would ask (normal = the user, auto = jess, unbound = yes).
+    permissions: PermissionMode,
+    /// jess's view of where calls happen, and its per-reply state (taint, denies).
+    jess_env: jess::Env,
+    jess_session: std::sync::Mutex<jess::Session>,
+    /// Calls that ask the user whatever the mode (salvaged from text after outside content).
+    forced: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The model's context size (0 = unknown).
     n_ctx: u64,
 }
@@ -183,6 +200,9 @@ struct Call {
     asks: bool,
     /// Decided without running (refused, duplicate, over the cap).
     pre: Option<(bool, String, String)>,
+    /// Changes state (write, command, note): runs alone, never in a parallel batch
+    /// (a command could otherwise race a file tool's checks).
+    solo: bool,
 }
 
 impl Engine {
@@ -547,10 +567,12 @@ impl Engine {
         if settings.tools_web && tools.is_some() {
             self.web.prewarm(&settings.web);
         }
-        let seen_urls = {
+        let (seen_urls, outside_content) = {
             let msgs = self.store.messages(chat_id)?;
             let texts = msgs.iter().filter(|m| m.role == "user" || (m.role == "tool" && m.tool_name.as_deref() == Some("web_search"))).map(|m| m.content.as_str());
-            std::sync::Mutex::new(crate::web::seen_set(texts))
+            // Web pages and MCP results from earlier replies are still in the context.
+            let outside = msgs.iter().any(|m| m.role == "tool" && m.tool_name.as_deref().is_some_and(taints));
+            (std::sync::Mutex::new(crate::web::seen_set(texts)), outside)
         };
         let embedder = if Self::is_llama(settings) {
             Embedder::Llama { backend: &self.llama, settings }
@@ -586,7 +608,30 @@ impl Engine {
             && ollama.ps().await.map(|ps| !ps.iter().any(|p| p.name == chat.model)).unwrap_or(false);
         let answer_on_budget = settings.thinking_budget_action == "answer" && is_llama_backend;
         let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings);
-        let ctx = Ctx { chat_id, settings, policy: &policy, embedder, sink, approver, cancel: &cancel, seen_urls, cwd, shell_writable, n_ctx };
+        let permissions = permissions::chat_mode(&settings.permission_mode, &chat.overrides);
+        let jess_env = permissions::env(policy.home(), setup.workspace.as_ref().map(|w| w.path.clone()), &cwd);
+        let mut jess_session = jess::Session::new();
+        if outside_content {
+            jess_session.taint();
+        }
+        let jess_session = std::sync::Mutex::new(jess_session);
+        let ctx = Ctx {
+            chat_id,
+            settings,
+            policy: &policy,
+            embedder,
+            sink,
+            approver,
+            cancel: &cancel,
+            seen_urls,
+            cwd,
+            shell_writable,
+            n_ctx,
+            permissions,
+            jess_env,
+            jess_session,
+            forced: Default::default(),
+        };
         let mut compaction = self.store.compaction(chat_id)?;
         let mut system = harness::join(&self.sections(&setup, compaction.as_ref())?);
 
@@ -888,16 +933,25 @@ impl Engine {
                     },
                     ToolCallVerdict::Run => None,
                 };
-                let asks = pre.is_none() && self.needs_approval(&ctx, &name, &args).await;
+                // A call recovered from the reply's text or thinking may be quoted from
+                // outside content (a page saying <tool_call>…): once such content is in
+                // the chat, anything but a local read asks the user, in every mode.
+                let forced = pre.is_none() && salvaged && !local_read(&name) && ctx.jess_session.lock().unwrap().tainted();
+                if forced {
+                    ctx.forced.lock().unwrap().insert(call_id.clone());
+                }
+                let asks = pre.is_none() && (forced || self.needs_approval(&ctx, &name, &args).await);
                 sink.emit(chat_id, TurnEvent::ToolCall { call_id: call_id.clone(), name: name.clone(), args: args.clone(), needs_approval: asks });
-                prepared.push(Call { call_id, name, args, asks, pre });
+                let solo = tools::gate(&name) == Gate::Approve;
+                prepared.push(Call { call_id, name, args, asks, pre, solo });
             }
             let parallel = settings.harness.parallel_tools;
             let mut i = 0;
             while i < prepared.len() {
                 let mut j = i + 1;
-                if parallel && !prepared[i].asks {
-                    while j < prepared.len() && !prepared[j].asks {
+                let alone = |c: &Call| c.asks || c.solo;
+                if parallel && !alone(&prepared[i]) {
+                    while j < prepared.len() && !alone(&prepared[j]) {
                         j += 1;
                     }
                 }
@@ -915,7 +969,7 @@ impl Engine {
                     }
                     // An approved action (write, command, note change) can change what
                     // any call returns: running the tests again after an edit is no repeat.
-                    if meta["decision"] == "approved" && meta["ok"] == true {
+                    if meta["decision"].as_str().is_some_and(permissions::is_approved) && meta["ok"] == true {
                         tracker.changed_by(&c.name, &c.args);
                         earlier.clear();
                     }
@@ -937,21 +991,28 @@ impl Engine {
     /// time spent waiting for the user's approval).
     async fn run_call(&self, ctx: &Ctx<'_>, model: &str, c: &Call) -> (String, Value, Duration) {
         let started = Instant::now();
-        let (ok, decision, output) = match &c.pre {
-            Some(p) => p.clone(),
+        let (ok, decision, output, reason) = match &c.pre {
+            Some((ok, d, out)) => (*ok, d.clone(), out.clone(), None),
             None => self.execute(ctx, &c.call_id, &c.name, &c.args).await,
         };
+        if c.pre.is_none() && taints(&c.name) {
+            ctx.jess_session.lock().unwrap().taint();
+        }
         let waited = if c.asks { started.elapsed() } else { Duration::ZERO };
-        let _ = self.store.audit(Some(ctx.chat_id), Some(model), &c.name, &c.args, &decision, ok, &output);
+        // The audit log keeps a bounded copy (an MCP server or command could return megabytes).
+        let _ = self.store.audit(Some(ctx.chat_id), Some(model), &c.name, &c.args, &decision, ok, &short(&output, 64 * 1024));
         let cap = self.tool_cap_bytes(ctx);
         let (output, cut) = context::cap_tool_output(&c.name, &output, cap);
         let mut meta = json!({"decision": decision, "ok": ok, "args": c.args});
         if let Some((shown, total)) = cut {
             meta["truncated"] = json!({"shown": shown, "total": total});
         }
+        if let Some(r) = &reason {
+            meta["reason"] = json!(r);
+        }
         ctx.sink.emit(
             ctx.chat_id,
-            TurnEvent::ToolResult { call_id: c.call_id.clone(), name: c.name.clone(), ok, decision, output: short(&output, 4000) },
+            TurnEvent::ToolResult { call_id: c.call_id.clone(), name: c.name.clone(), ok, decision, output: short(&output, 4000), reason },
         );
         (output, meta, waited)
     }
@@ -972,17 +1033,88 @@ impl Engine {
         }
     }
 
-    /// Will this call stop for the user's approval?
+    /// Will this call stop for the user's approval, in the chat's permission mode?
+    /// (A guess before the round runs; `permit` decides when the call runs.)
     async fn needs_approval(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> bool {
+        if !self.would_ask(ctx, name, args).await {
+            return false;
+        }
+        if ctx.permissions == PermissionMode::Normal {
+            return true;
+        }
+        let exists = name == "write_file"
+            && arg_str(args, &["path", "file"]).is_some_and(|p| {
+                let p = tools::policy::expand_home(&p, ctx.policy.home());
+                ctx.cwd.join(p).exists()
+            });
+        let action = self.jess_action(ctx, name, args, exists).await;
+        permissions::preview(ctx.permissions, &action, &ctx.jess_env, &ctx.jess_session.lock().unwrap())
+    }
+
+    /// The call as jess sees it.
+    async fn jess_action(&self, ctx: &Ctx<'_>, name: &str, args: &Value, exists: bool) -> jess::Action {
+        let seen = matches!(name, "web_fetch" | "fetch_url") && !self.unlisted_url(ctx, args);
+        let mcp = match name.contains("__") {
+            true => self.mcp.resolve(name).await.map(|(c, t)| (c.config().name.clone(), t.name.clone(), t.read_only)),
+            false => None,
+        };
+        permissions::action(name, args, seen, mcp.as_ref().map(|(s, t, ro)| (s.as_str(), t.as_str(), *ro)), exists)
+    }
+
+    /// A web_fetch URL that wasn't in a search result, a fetched page's links or a user message.
+    fn unlisted_url(&self, ctx: &Ctx<'_>, args: &Value) -> bool {
+        let url = arg_str(args, &["url", "link"]).unwrap_or_default();
+        let url = if url.contains("://") { url } else { format!("https://{url}") };
+        !ctx.seen_urls.lock().unwrap().contains(&crate::web::seen_key(&url))
+    }
+
+    /// A call that would ask: ask the user, or let the chat's permission mode
+    /// answer. `Ok((decision, reason))` = go ahead; `Err((decision, output for
+    /// the model))` = it doesn't run. `no` is what the model hears when the user
+    /// declines.
+    async fn permit(
+        &self,
+        ctx: &Ctx<'_>,
+        action: &jess::Action,
+        mut req: ApprovalRequest,
+        no: &str,
+        forced: bool,
+        floor: bool,
+    ) -> std::result::Result<(String, Option<String>), (String, String)> {
+        // forced: the user answers whatever the mode. floor: the user set this to
+        // always ask (web_fetch "always", an MCP server on "ask"): auto mode may
+        // refuse it, never allow it.
+        let mode = if forced { PermissionMode::Normal } else { ctx.permissions };
+        let mut outcome = {
+            let mut session = ctx.jess_session.lock().unwrap();
+            permissions::decide(mode, action, &ctx.jess_env, &mut session)
+        };
+        if forced {
+            outcome = Outcome::Ask { reason: Some("this call was recovered from the model's text after outside content (a web page or MCP result) entered the chat; it may be quoted from that content".into()) };
+        } else if floor && mode == PermissionMode::Auto
+            && let Outcome::Run { reason, .. } = &outcome
+        {
+            outcome = Outcome::Ask { reason: Some(format!("{reason}; asking anyway because your settings say to always ask for this")) };
+        }
+        match outcome {
+            Outcome::Run { decision, reason } => Ok((decision.into(), (decision == "allowed").then_some(reason))),
+            Outcome::Block { reason } => Err(("blocked".into(), format!("error: auto mode refused this without asking the user: {reason}.{}", prompts::BLOCKED_SUFFIX))),
+            Outcome::Ask { reason } => {
+                if let Some(r) = &reason {
+                    req.details = if req.details.is_empty() { format!("Auto mode asks: {r}") } else { format!("{}\n\nAuto mode asks: {r}", req.details) };
+                }
+                if self.ask(ctx, req).await { Ok(("approved".into(), reason)) } else { Err(("denied".into(), declined(no))) }
+            }
+        }
+    }
+
+    /// Would this call ask in normal mode (the tool's gate, web_fetch_approval, the MCP server's rule)?
+    async fn would_ask(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> bool {
         match name {
             "web_fetch" | "fetch_url" => match ctx.settings.web_fetch_approval.as_str() {
                 "never" => false,
                 "always" => true,
-                _ => {
-                    let url = arg_str(args, &["url", "link"]).unwrap_or_default();
-                    let url = if url.contains("://") { url } else { format!("https://{url}") };
-                    !ctx.seen_urls.lock().unwrap().contains(&crate::web::url_key(&url))
-                }
+                _ => self.unlisted_url(ctx, args),
             },
             _ if tools::gate(name) == Gate::Approve => true,
             _ => match self.mcp.resolve(name).await {
@@ -1005,9 +1137,28 @@ impl Engine {
         }
     }
 
-    /// Run one tool call. Returns (ok, decision, output for the model).
-    async fn execute(&self, ctx: &Ctx<'_>, call_id: &str, name: &str, args: &Value) -> (bool, String, String) {
+    /// Run one tool call. Returns (ok, decision, output for the model, why the
+    /// permission mode decided as it did).
+    async fn execute(&self, ctx: &Ctx<'_>, call_id: &str, name: &str, args: &Value) -> (bool, String, String, Option<String>) {
         let cwd = &ctx.cwd;
+        let mut why: Option<String> = None;
+        let forced = ctx.forced.lock().unwrap().contains(call_id);
+        // The gate for calls that would ask: `gate!(action, request, what the model hears if declined)`
+        // returns the decision, or returns from the call when it doesn't run.
+        macro_rules! gate {
+            ($action:expr, $req:expr, $no:expr) => {
+                gate!($action, $req, $no, false)
+            };
+            ($action:expr, $req:expr, $no:expr, $floor:expr) => {
+                match self.permit(ctx, &$action, $req, $no, forced, $floor).await {
+                    Ok((decision, reason)) => {
+                        why = reason;
+                        decision
+                    }
+                    Err((decision, reason)) => return Ok((decision, reason)),
+                }
+            };
+        }
         let res: Result<(String, String)> = async {
             match name {
                 "list_dir" => {
@@ -1052,11 +1203,15 @@ impl Engine {
                         details: format!("{} bytes", w.new_content.len()),
                         ..Self::approval(ctx, name, title)
                     };
-                    if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), declined("the user declined this change")));
+                    // jess judges where the write really goes (a symlinked name could
+                    // otherwise pass for an ordinary file), not the name the model wrote.
+                    let mut action = self.jess_action(ctx, name, args, w.existed).await;
+                    if let jess::Action::WriteFile { path, .. } | jess::Action::EditFile { path, .. } = &mut action {
+                        *path = w.path.display().to_string();
                     }
+                    let decision = gate!(action, req, "the user declined this change");
                     let done = tools::fs::commit_write(ctx.policy, &w)?;
-                    Ok(("approved".into(), write_summary(name, &done, &w.diff)))
+                    Ok((decision, write_summary(name, &done, &w.diff)))
                 }
                 "run_shell" => {
                     let cmd = arg_str(args, &["command", "cmd"]).context("missing command")?;
@@ -1069,7 +1224,7 @@ impl Engine {
                     let req = ApprovalRequest {
                         command: Some(cmd.clone()),
                         details: format!(
-                            "Sandboxed: {files}, no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
+                            "Sandboxed: {files}; home hidden except toolchains and this folder, denylisted secrets masked, repositories read-only; no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
                             s.tmp_size_mb,
                             s.timeout_secs,
                             s.max_output_bytes / 1024,
@@ -1077,9 +1232,7 @@ impl Engine {
                         ),
                         ..Self::approval(ctx, name, "Run this command?")
                     };
-                    if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), declined("the user declined to run this command")));
-                    }
+                    let decision = gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined to run this command");
                     let out = sandbox::run_in(&cmd, ctx.policy, s, cwd, ctx.shell_writable.as_deref()).await?;
                     let mut text = format!("exit code: {}\n", out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "killed".into()));
                     if out.timed_out {
@@ -1094,7 +1247,11 @@ impl Engine {
                     if out.truncated {
                         text.push_str("(output truncated)\n");
                     }
-                    Ok(("approved".into(), text))
+                    for w in &out.warnings {
+                        text.push_str(&format!("kestrel: {w}\n"));
+                        ctx.sink.emit(ctx.chat_id, TurnEvent::Notice { message: format!("Shell: {w}") });
+                    }
+                    Ok((decision, text))
                 }
                 "search_memory" => {
                     let q = arg_str(args, &["query", "q"]).context("missing query")?;
@@ -1170,17 +1327,15 @@ impl Engine {
                         _ => "Let the model edit this note?",
                     };
                     let req = ApprovalRequest { diff: Some(diff), details: title.clone(), ..Self::approval(ctx, name, ask) };
-                    if !self.ask(ctx, req).await {
-                        return Ok(("denied".into(), declined("the user declined this note change")));
-                    }
+                    let decision = gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined this note change");
                     match id {
                         Some(id) => {
                             self.store.update_note(id, &title, &body)?;
-                            Ok(("approved".into(), format!("note {id} ({title}) updated")))
+                            Ok((decision, format!("note {id} ({title}) updated")))
                         }
                         None => {
                             let id = self.store.create_note(&title, &body, "model")?;
-                            Ok(("approved".into(), format!("saved as note {id} ({title})")))
+                            Ok((decision, format!("saved as note {id} ({title})")))
                         }
                     }
                 }
@@ -1205,6 +1360,10 @@ impl Engine {
                     anyhow::ensure!(ctx.settings.tools_web, "web search is turned off in settings");
                     let search = self.web.get(&ctx.settings.web)?;
                     let q = arg_str(args, &["query", "q"]).context("missing query")?;
+                    if forced {
+                        let req = ApprovalRequest { details: format!("Search query: {q}"), ..Self::approval(ctx, name, "Let the model search the web?") };
+                        gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined this search");
+                    }
                     let mut query = kestrel_search::Query::new(q);
                     query.page = arg_i64(args, "page").unwrap_or(1).clamp(1, 20) as u32;
                     query.max_results = arg_i64(args, "max_results").map(|n| n.clamp(1, 30) as usize);
@@ -1231,7 +1390,7 @@ impl Engine {
                     {
                         let mut seen = ctx.seen_urls.lock().unwrap();
                         for h in &r.results {
-                            seen.insert(crate::web::url_key(&h.url));
+                            seen.insert(crate::web::seen_key(&h.url));
                         }
                     }
                     let text = kestrel_search::format_results(&r);
@@ -1244,17 +1403,15 @@ impl Engine {
                     anyhow::ensure!(ctx.settings.tools_web, "web access is turned off in settings");
                     let search = self.web.get(&ctx.settings.web)?;
                     let url = arg_str(args, &["url", "link"]).context("missing url")?;
-                    let mut decision = "auto";
-                    if self.needs_approval(ctx, name, args).await {
+                    let mut decision = "auto".to_string();
+                    if forced || self.would_ask(ctx, name, args).await {
                         let req = ApprovalRequest {
                             path: Some(url.clone()),
                             details: "This URL wasn't in a search result or one of your messages. Opening a URL the model wrote can send data to that site (in the address itself).".into(),
                             ..Self::approval(ctx, name, "Let the model open this web page?")
                         };
-                        if !self.ask(ctx, req).await {
-                            return Ok(("denied".into(), declined("the user declined to open this URL")));
-                        }
-                        decision = "approved";
+                        let always = ctx.settings.web_fetch_approval == "always";
+                        decision = gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined to open this URL", always);
                     }
                     let off = arg_i64(args, "offset").unwrap_or(0).max(0) as usize;
                     let max = arg_i64(args, "max_chars").map(|n| n.max(500) as usize);
@@ -1262,28 +1419,31 @@ impl Engine {
                     let p = search.fetch(&url, off, max, arg_bool(args, "links"), focus.as_deref()).await?;
                     {
                         let mut seen = ctx.seen_urls.lock().unwrap();
-                        seen.insert(crate::web::url_key(&p.url));
+                        seen.insert(crate::web::seen_key(&p.url));
                         for (_, l) in &p.links {
-                            seen.insert(crate::web::url_key(l));
+                            seen.insert(crate::web::seen_key(l));
                         }
                     }
-                    Ok((decision.into(), kestrel_search::format_page(&p)))
+                    Ok((decision, kestrel_search::format_page(&p)))
                 }
                 other => {
                     let Some((conn, tool)) = self.mcp.resolve(other).await else {
                         anyhow::bail!("unknown tool {other}; use only the tools listed for this chat")
                     };
-                    let mut decision = "auto";
-                    if crate::mcp::needs_approval(conn.config(), &tool) {
+                    let mut decision = "auto".to_string();
+                    // Auto mode also judges calls the server's rule lets through once
+                    // outside content is in the chat (tighten-only: jess may ask or refuse).
+                    let asks = crate::mcp::needs_approval(conn.config(), &tool);
+                    let tainted = ctx.permissions == PermissionMode::Auto && ctx.jess_session.lock().unwrap().tainted();
+                    if forced || asks || tainted {
                         let req = ApprovalRequest {
                             command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
                             details: tool.description.chars().take(300).collect(),
                             ..Self::approval(ctx, other, format!("Run {} on MCP server {}?", tool.name, conn.config().name))
                         };
-                        if !self.ask(ctx, req).await {
-                            return Ok(("denied".into(), declined("the user declined this tool call")));
-                        }
-                        decision = "approved";
+                        let action = permissions::action(other, args, false, Some((&conn.config().name, &tool.name, tool.read_only)), false);
+                        let floor = conn.config().approval != "auto" && conn.config().approval != "read_only";
+                        decision = gate!(action, req, "the user declined this tool call", floor);
                     }
                     let (is_err, text) = tokio::select! {
                         r = conn.call(&tool.name, args) => r?,
@@ -1292,17 +1452,17 @@ impl Engine {
                     if is_err {
                         anyhow::bail!("{text}");
                     }
-                    Ok((decision.into(), text))
+                    Ok((decision, text))
                 }
             }
         }
         .await;
         match res {
             Ok((decision, out)) => {
-                let ok = decision != "denied";
-                (ok, decision, out)
+                let ok = decision != "denied" && decision != "blocked";
+                (ok, decision, out, why)
             }
-            Err(e) => (false, "refused".into(), format!("error: {e:#}")),
+            Err(e) => (false, "refused".into(), format!("error: {e:#}"), why),
         }
     }
 }
@@ -1387,6 +1547,17 @@ fn call_key(name: &str, args: &Value) -> String {
 /// Result text for a call the user declined, with the "don't retry" rule next to it.
 fn declined(what: &str) -> String {
     format!("{what}.{}", prompts::DECLINED_SUFFIX)
+}
+
+/// Tools that only read local data (files under the policy, notes) or compute.
+fn local_read(tool: &str) -> bool {
+    matches!(tool, "list_dir" | "read_file" | "search_files" | "find_files" | "search_memory" | "read_note" | "list_notes" | "update_plan" | "calculate")
+}
+
+/// Results of these tools are content from outside (web pages, MCP servers),
+/// which may carry prompt injection; auto mode gets stricter after them.
+fn taints(tool: &str) -> bool {
+    matches!(tool, "web_search" | "web_fetch" | "fetch_url") || tool.contains("__")
 }
 
 /// update_plan's steps, normalised: [{step, status}] with status pending |
