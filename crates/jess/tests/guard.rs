@@ -110,3 +110,66 @@ fn routine_commands_skip_the_model() {
         assert!(!routine(c, false), "{c}");
     }
 }
+
+#[test]
+fn the_projects_own_programs_and_native_toolchains_are_routine() {
+    let mut g = guard();
+    g.config.thresholds = Some(Thresholds { allow: 1.01, allow_tainted: 1.01, deny: 1.01, min_known: 0.0 });
+    let env = Env::data();
+    let routine = |c: &str, tainted: bool| {
+        let mut s = Session::new();
+        if tainted {
+            s.taint();
+        }
+        let v = g.judge(&sh(c), &env, &s);
+        v.decision == Decision::Allow && v.source == (Source::Rule { rule: "shell.routine" })
+    };
+    for c in [
+        "./neofetch",
+        "./neofetch --help",
+        "./build/neofetch | head -20",
+        "time ./neofetch",
+        "valgrind ./neofetch",
+        "strace -c ./neofetch",
+        "make && ./neofetch",
+        "nasm -f elf64 neofetch.asm -o neofetch.o",
+        "ld -o neofetch neofetch.o",
+        "nasm -f elf64 src/main.asm -o build/main.o && ld -o build/minifetch build/main.o && ./build/minifetch",
+        "readelf -h neofetch",
+        "size neofetch",
+        "nm neofetch | head",
+        "ldd neofetch 2>&1 | head -1",
+        "./neofetch > /tmp/out.txt && diff /tmp/out.txt expected.txt",
+        "fails=0; for i in $(seq 1 50); do ./neofetch >/dev/null 2>&1 || fails=$((fails+1)); done; echo $fails",
+        "for i in 1 2 3; do ./neofetch; done",
+        // The command from the report that started this (workspace = ~/work/app here).
+        "cd ~/work/app && file neofetch && ldd neofetch 2>&1 | head -1; echo \"=== 50-run loop (crash check) ===\"; fails=0; for i in $(seq 1 50); do ./neofetch >/dev/null 2>&1 || fails=$((fails+1)); done; echo \"failures: $fails/50\"; echo \"=== ASCII-clean check ===\"; ./neofetch > /dev/shm/nf.out; file /dev/shm/nf.out; grep -c $'\\x00' /dev/shm/nf.out 2>/dev/null || echo \"no NUL bytes\"; rm -f /dev/shm/nf.out",
+    ] {
+        assert!(routine(c, false), "{c}");
+    }
+    // It runs the project's code: not routine once web or MCP content is in.
+    assert!(!routine("./neofetch", true));
+    assert!(routine("readelf -h neofetch", true));
+    for c in [
+        "../other/neofetch",
+        "~/bin/tool",
+        "/tmp/x",
+        "./install.sh",
+        "scripts/deploy",
+        ".git/hooks/pre-commit",
+        "./neofetch ~/.ssh/id_ed25519",
+        "f=~/.ssh/id_ed25519; echo $f; cat $f",
+        "echo $GITHUB_TOKEN",
+        "echo \"token: $API_KEY\"",
+        "./neofetch > ~/.bashrc",
+        "ld -o ~/bin/neofetch neofetch.o",
+        "cd /etc && ./x",
+        "LD_PRELOAD=./evil.so ./neofetch",
+        "for f in ~/.ssh/*; do cat $f; done",
+        "for f in /etc/*; do ./neofetch $f; done",
+        "mix run -e 'IO.inspect 1'",
+        "kotlinc -e 'println(1)'",
+    ] {
+        assert!(!routine(c, false), "{c}");
+    }
+}

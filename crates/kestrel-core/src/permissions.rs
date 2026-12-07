@@ -186,6 +186,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_runs_the_projects_own_program() {
+        // An assembly project: build with nasm/ld, run the binary in a loop.
+        // jess had never seen these programs and asked for every one.
+        let mut s = jess::Session::new();
+        let cmd = "nasm -f elf64 neofetch.asm -o neofetch.o && ld -o neofetch neofetch.o && readelf -h neofetch; \
+                   fails=0; for i in $(seq 1 50); do ./neofetch >/dev/null 2>&1 || fails=$((fails+1)); done; echo \"failures: $fails/50\"";
+        assert!(matches!(decide(PermissionMode::Auto, &shell(cmd), &env(), &mut s), Outcome::Run { decision: "allowed", .. }));
+        // After web content it runs the project's code: asks.
+        s.taint();
+        assert!(matches!(decide(PermissionMode::Auto, &shell("./neofetch"), &env(), &mut s), Outcome::Ask { .. }));
+    }
+
+    #[test]
     fn auto_breaker_asks_after_repeated_denies() {
         let mut s = jess::Session::new();
         for _ in 0..3 {

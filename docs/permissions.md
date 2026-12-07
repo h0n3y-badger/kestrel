@@ -13,7 +13,8 @@ MCP tools whose server rule asks. Calls that never ask (reads, searches,
 
 The app default is in Settings → Harness → Permissions (`permission_mode`,
 default `normal`); each chat can pick its own in the composer's Permissions
-menu (`overrides.permissions`).
+menu (`overrides.permissions`). A switch takes effect from the next call, also
+in the middle of a running reply (the engine reads the mode at every call).
 
 What no mode changes: the path policy (read denylist, write allowlist,
 always-denied paths such as Kestrel's data dir, key stores and credential
@@ -28,8 +29,9 @@ hint for the model: the sandbox is what actually stops them.
 
 Some calls ask even in auto and unbound:
 
-* a tool call recovered from the model's *text* (not a real tool call) after
-  web/MCP content is in the chat: it may be an instruction quoted from that
+* a tool call recovered from the model's *text* (not a real tool call) when a
+  web page, search result or MCP result in the chat contained `<tool_call>`
+  markup: it may be an instruction quoted from that
   content, so it gets the normal dialog with that reason;
 * in auto, `web_fetch` when `web_fetch_approval` is `always`, and MCP tools
   whose server rule asks: jess's *allow* doesn't override a setting that says

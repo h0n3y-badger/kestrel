@@ -203,7 +203,7 @@ impl Guard {
         if floor.is_none()
             && self.config.routine
             && let Some(a) = &analysis
-            && let Some(why) = routine::shell(a, session.tainted())
+            && let Some(why) = routine::shell(a, &env.path_env(), session.tainted())
         {
             return Verdict::rule(Decision::Allow, "shell.routine", why);
         }

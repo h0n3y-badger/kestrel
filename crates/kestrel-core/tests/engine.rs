@@ -816,6 +816,57 @@ async fn quoted_tool_call_after_web_content_asks_even_in_unbound() {
 }
 
 #[tokio::test]
+async fn text_tool_calls_after_plain_web_content_follow_the_mode() {
+    // Some models type every call as text. A fetched page without tool-call
+    // markup can't be what the model quoted, so unbound stays unbound.
+    let typed = r#"<tool_call>{"name": "run_shell", "arguments": {"command": "echo hi"}}</tool_call>"#;
+    let (host, _) = mock_ollama(vec![Round { chunks: vec![say(typed), done()], delay: Duration::ZERO }, Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO }]).await;
+    let s = setup(&host, |a, _| a.permission_mode = "unbound".into());
+    with_history(&s, "summarize this page", Some(("web_fetch", "A plain page about neofetch.")));
+    let no = Nope::default();
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go on"), &rec, &no, CancellationToken::new()).await.unwrap();
+    assert!(no.0.lock().unwrap().is_empty(), "{:?}", no.0.lock().unwrap());
+    let r = rec.tool_results();
+    assert!(r.len() == 1 && r[0].2 == "unbound" && r[0].3.contains("hi"), "{r:?}");
+}
+
+/// Approves, and on the first request switches the chat to `to` (the user
+/// changing the composer's Permissions menu while a reply runs).
+struct Switcher {
+    store: Arc<Store>,
+    chat: i64,
+    to: &'static str,
+    asked: Mutex<Vec<ApprovalRequest>>,
+}
+impl Approver for Switcher {
+    fn approve<'a>(&'a self, req: ApprovalRequest) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let mut asked = self.asked.lock().unwrap();
+        if asked.is_empty() {
+            let mut c = self.store.chat(self.chat).unwrap().unwrap();
+            c.overrides["permissions"] = json!(self.to);
+            self.store.update_chat(&c).unwrap();
+        }
+        asked.push(req);
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn switching_mode_mid_reply_applies_to_the_next_call() {
+    let sh = |c: &str| Round { chunks: vec![call("run_shell", json!({"command": c})), done()], delay: Duration::ZERO };
+    let (host, _) = mock_ollama(vec![sh("echo one"), sh("echo two"), sh("echo three"), Round { chunks: vec![say("ok"), done()], delay: Duration::ZERO }]).await;
+    let s = setup(&host, |_, _| {});
+    let sw = Switcher { store: s.store.clone(), chat: s.chat, to: "unbound", asked: Mutex::default() };
+    let rec = Recorder::default();
+    s.engine.run_turn(s.chat, Some("go"), &rec, &sw, CancellationToken::new()).await.unwrap();
+    let r = rec.tool_results();
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(sw.asked.lock().unwrap().len(), 1, "only the call before the switch asks");
+    assert_eq!(r.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["approved", "unbound", "unbound"]);
+}
+
+#[tokio::test]
 async fn auto_mode_respects_always_ask_settings() {
     // web_fetch_approval = "always": jess would allow a seen URL, the setting still asks.
     let (host, _) = mock_ollama(vec![

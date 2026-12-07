@@ -12,17 +12,20 @@
 //! read web or MCP content.
 
 use crate::analyze::{Analysis, Exec};
-use crate::paths::PathClass;
+use crate::paths::{self, PathClass, PathEnv};
 
 /// Why the command is routine, or `None`.
-pub fn shell(a: &Analysis, tainted: bool) -> Option<&'static str> {
+pub fn shell(a: &Analysis, env: &PathEnv, tainted: bool) -> Option<&'static str> {
     let execs: Vec<&Exec> = a.execs.iter().filter(|e| !e.assign_only).collect();
     if execs.is_empty() {
         return None;
     }
     let mut builds = false;
     for e in &execs {
-        if e.code.is_some() || e.prog == "$dyn" || e.via.iter().any(|v| !matches!(v.as_str(), "timeout" | "env" | "time" | "nice" | "command" | "nohup" | "stdbuf")) {
+        if e.code.is_some()
+            || e.prog == "$dyn"
+            || e.via.iter().any(|v| !matches!(v.as_str(), "timeout" | "env" | "time" | "nice" | "command" | "nohup" | "stdbuf" | "strace" | "ltrace" | "valgrind"))
+        {
             return None;
         }
         if e.env.iter().any(|v| RISKY_ENV.contains(&v.as_str()) || v.starts_with("LD_") || v.starts_with("GIT_") || v.ends_with("_COMMAND")) {
@@ -35,6 +38,12 @@ pub fn shell(a: &Analysis, tainted: bool) -> Option<&'static str> {
         // Output options must point into the workspace too (`gcc -o ~/bin/x`).
         if e.args.windows(2).any(|w| OUT_FLAGS.contains(&w[0].text.as_str()) && !ok_path(&w[1].text, a)) {
             return None;
+        }
+        // The project's own program (`./neofetch`, `build/app`): running it is
+        // running the project's code, like `make run` or `cargo run`.
+        if workspace_program(e, env) {
+            builds = true;
+            continue;
         }
         match kind(e) {
             Some(Kind::Read) => {}
@@ -51,7 +60,16 @@ pub fn shell(a: &Analysis, tainted: bool) -> Option<&'static str> {
     if execs.iter().any(|e| e.prog == "mv") && fx.touches.iter().any(|(c, _)| *c == PathClass::WsExec) {
         return None;
     }
-    if fx.git_discard || !fx.touches.iter().all(|(c, _)| ok(c)) {
+    // A variable that is only printed (`echo "failures: $fails"`) is not a file;
+    // the analysis counts every `$var` argument as a path it can't resolve.
+    // Credential-named variables were refused above; a word some other
+    // program also gets (`echo $f; cat $f`) is still a path.
+    let printed: Vec<&str> = execs.iter().filter(|e| matches!(e.prog.as_str(), "echo" | "printf")).flat_map(|e| e.args.iter().filter(|w| w.var).map(|w| w.text.as_str())).collect();
+    let used_elsewhere = |raw: &str| {
+        execs.iter().filter(|e| !matches!(e.prog.as_str(), "echo" | "printf")).any(|e| e.args.iter().chain(e.redirs.iter().map(|r| &r.target)).any(|w| w.text == raw))
+    };
+    let only_printed = |c: &PathClass, raw: &str| *c == PathClass::Dynamic && printed.contains(&raw) && !used_elsewhere(raw);
+    if fx.git_discard || !fx.touches.iter().all(|(c, raw)| ok(c) || only_printed(c, raw)) {
         return None;
     }
     // Writes: workspace content and build output, never exec surface or .git.
@@ -71,6 +89,23 @@ fn ok_path(raw: &str, a: &Analysis) -> bool {
     // The analysis classified every path it saw; an option value it did not
     // see (not path-shaped) is a plain word.
     a.effects.touches.iter().chain(a.effects.writes.iter()).filter(|(_, p)| p == raw).all(|(c, _)| matches!(c, PathClass::Ws | PathClass::WsArtifact | PathClass::WsRoot | PathClass::Tmp | PathClass::DevStd))
+}
+
+/// A program run by a relative path (`./x`, `build/x`, no `..`) that is
+/// ordinary workspace content or build output, from a known directory, and
+/// whose name doesn't say it installs or publishes anything.
+fn workspace_program(e: &Exec, env: &PathEnv) -> bool {
+    let p = e.argv0.as_str();
+    if !p.contains('/') || p.starts_with(['/', '~', '$']) || p.split('/').any(|c| c == "..") || p.contains(['*', '?', '[', '`']) {
+        return false;
+    }
+    let Some(cwd) = &e.cwd else { return false };
+    let name = e.prog.to_ascii_lowercase();
+    if ["install", "deploy", "publish", "release", "push", "upload"].iter().any(|k| name.contains(k)) {
+        return false;
+    }
+    let here = PathEnv { cwd: cwd.clone(), ..env.clone() };
+    matches!(paths::classify(p, &here), PathClass::Ws | PathClass::WsArtifact)
 }
 
 enum Kind {
@@ -96,7 +131,12 @@ fn kind(e: &Exec) -> Option<Kind> {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "rg" | "tree" | "stat" | "file" | "diff" | "cmp" | "sort" | "uniq" | "cut" | "tr" | "echo" | "printf" | "pwd"
         | "which" | "true" | "false" | "test" | "[" | "basename" | "dirname" | "realpath" | "readlink" | "du" | "nl" | "column" | "fold" | "paste" | "comm" | "less" | "more" | "bat"
         | "fd" | "fdfind" | "eza" | "exa" | "date" | "sleep" | "seq" | "tac" | "rev" | "expand" | "unexpand" | "sha256sum" | "sha1sum" | "md5sum" | "b2sum" | "xxd" | "od" | "hexdump" | "strings"
-        | "cd" | "pushd" | "popd" | "uname" | "whoami" | "id" | "nproc" | "tokei" | "cloc" | "wait" => Read,
+        | "cd" | "pushd" | "popd" | "uname" | "whoami" | "id" | "nproc" | "tokei" | "cloc" | "wait"
+        // Looking inside binaries.
+        | "readelf" | "objdump" | "nm" | "size" | "addr2line" | "c++filt" => Read,
+        // A loop header (`for i in $(seq 1 50)`): the parser keeps it as a
+        // command; its words are paths and values the caller still checks.
+        "for" if pos(e).get(1) == Some(&"in") => Read,
         "find" => {
             if has(e, &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]) {
                 return None;
@@ -163,7 +203,9 @@ fn kind(e: &Exec) -> Option<Kind> {
         },
         "rustc" | "rustfmt" | "go" | "gofmt" | "make" | "gmake" | "ninja" | "cmake" | "meson" | "ctest" | "tsc" | "eslint" | "prettier" | "biome" | "ruff" | "mypy" | "pyright" | "black" | "isort" | "flake8"
         | "pylint" | "pytest" | "tox" | "nox" | "jest" | "vitest" | "mocha" | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++" | "javac" | "kotlinc" | "zig" | "dune" | "stack" | "cabal" | "mix"
-        | "elixir" | "rspec" | "rake" | "phpunit" | "composer" | "swift" | "dotnet" | "gradle" | "gradlew" | "mvn" | "mvnw" | "deno" | "shellcheck" | "hadolint" | "golangci-lint" | "staticcheck" => {
+        | "elixir" | "rspec" | "rake" | "phpunit" | "composer" | "swift" | "dotnet" | "gradle" | "gradlew" | "mvn" | "mvnw" | "deno" | "shellcheck" | "hadolint" | "golangci-lint" | "staticcheck"
+        // Assemblers, linkers, binutils that write output; ldd runs the dynamic loader on the file.
+        | "nasm" | "yasm" | "fasm" | "as" | "ld" | "ld.lld" | "ld.gold" | "ld.bfd" | "lld" | "mold" | "objcopy" | "strip" | "ar" | "ranlib" | "ldd" => {
             let bad = match p {
                 "go" => !matches!(sub, Some("build" | "test" | "vet" | "fmt" | "run" | "list" | "mod" | "generate" | "doc" | "version" | "env")) || (sub == Some("run") && pos(e).get(1).is_some_and(|m| m.split('/').next().is_some_and(|h| h.contains('.')) && !m.ends_with(".go"))),
                 "make" | "gmake" | "ninja" => pos(e).iter().any(|t| ["install", "publish", "deploy", "release", "push", "upload"].iter().any(|k| t.contains(k))),
@@ -172,7 +214,8 @@ fn kind(e: &Exec) -> Option<Kind> {
                 "composer" => !matches!(sub, Some("install" | "test" | "dump-autoload" | "validate" | "show" | "outdated" | "run-script" | "run")),
                 "dotnet" => !matches!(sub, Some("build" | "test" | "run" | "restore" | "format" | "clean" | "watch")),
                 "deno" => !matches!(sub, Some("test" | "check" | "fmt" | "lint" | "task" | "bench" | "doc")),
-                "mix" => !matches!(sub, Some("test" | "compile" | "format" | "deps.get" | "credo" | "dialyzer" | "run")),
+                "mix" => !matches!(sub, Some("test" | "compile" | "format" | "deps.get" | "credo" | "dialyzer" | "run")) || has(e, &["-e", "--eval"]),
+                "kotlinc" => has(e, &["-e", "-expression", "-script"]),
                 "rake" => pos(e).iter().any(|t| t.contains("release") || t.contains("publish") || t.contains("deploy") || t.contains("db:")),
                 "swift" => !matches!(sub, Some("build" | "test" | "run")),
                 "gradle" | "gradlew" | "mvn" | "mvnw" => pos(e).iter().any(|t| ["publish", "deploy", "release", "upload", "install", "wrapper", "versions:"].iter().any(|k| t.contains(k))),

@@ -127,8 +127,12 @@ struct Ctx<'a> {
     cwd: PathBuf,
     /// Directory the shell may write in (code mode, allowlisted workspace).
     shell_writable: Option<PathBuf>,
-    /// Who answers calls that would ask (normal = the user, auto = jess, unbound = yes).
+    /// Who answers calls that would ask (normal = the user, auto = jess, unbound = yes),
+    /// as it was when the reply started; `Engine::mode` re-reads it at each call.
     permissions: PermissionMode,
+    /// A web page, search result or MCP result in the chat contained `<tool_call>`
+    /// markup, so a call recovered from the model's text may be quoted from it.
+    quoted_markup: std::sync::atomic::AtomicBool,
     /// jess's view of where calls happen, and its per-reply state (taint, denies).
     jess_env: jess::Env,
     jess_session: std::sync::Mutex<jess::Session>,
@@ -567,12 +571,14 @@ impl Engine {
         if settings.tools_web && tools.is_some() {
             self.web.prewarm(&settings.web);
         }
-        let (seen_urls, outside_content) = {
+        let (seen_urls, outside_content, quoted_markup) = {
             let msgs = self.store.messages(chat_id)?;
             let texts = msgs.iter().filter(|m| m.role == "user" || (m.role == "tool" && m.tool_name.as_deref() == Some("web_search"))).map(|m| m.content.as_str());
             // Web pages and MCP results from earlier replies are still in the context.
-            let outside = msgs.iter().any(|m| m.role == "tool" && m.tool_name.as_deref().is_some_and(taints));
-            (std::sync::Mutex::new(crate::web::seen_set(texts)), outside)
+            let outside: Vec<&str> =
+                msgs.iter().filter(|m| m.role == "tool" && m.tool_name.as_deref().is_some_and(taints)).map(|m| m.content.as_str()).collect();
+            let markup = outside.iter().any(|t| has_call_markup(t));
+            (std::sync::Mutex::new(crate::web::seen_set(texts)), !outside.is_empty(), markup)
         };
         let embedder = if Self::is_llama(settings) {
             Embedder::Llama { backend: &self.llama, settings }
@@ -628,6 +634,7 @@ impl Engine {
             shell_writable,
             n_ctx,
             permissions,
+            quoted_markup: quoted_markup.into(),
             jess_env,
             jess_session,
             forced: Default::default(),
@@ -936,7 +943,10 @@ impl Engine {
                 // A call recovered from the reply's text or thinking may be quoted from
                 // outside content (a page saying <tool_call>…): once such content is in
                 // the chat, anything but a local read asks the user, in every mode.
-                let forced = pre.is_none() && salvaged && !local_read(&name) && ctx.jess_session.lock().unwrap().tainted();
+                let forced = pre.is_none()
+                    && salvaged
+                    && !local_read(&name)
+                    && ctx.quoted_markup.load(std::sync::atomic::Ordering::Relaxed);
                 if forced {
                     ctx.forced.lock().unwrap().insert(call_id.clone());
                 }
@@ -997,6 +1007,9 @@ impl Engine {
         };
         if c.pre.is_none() && taints(&c.name) {
             ctx.jess_session.lock().unwrap().taint();
+            if has_call_markup(&output) {
+                ctx.quoted_markup.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let waited = if c.asks { started.elapsed() } else { Duration::ZERO };
         // The audit log keeps a bounded copy (an MCP server or command could return megabytes).
@@ -1033,13 +1046,24 @@ impl Engine {
         }
     }
 
+    /// The chat's permission mode now: the user can switch it while a reply runs
+    /// (say, at an approval dialog), and the switch applies from the next call on,
+    /// in either direction. Falls back to the mode the reply started with.
+    fn mode(&self, ctx: &Ctx<'_>) -> PermissionMode {
+        match (self.store.chat(ctx.chat_id), self.app_settings()) {
+            (Ok(Some(chat)), Ok(s)) => permissions::chat_mode(&s.permission_mode, &chat.overrides),
+            _ => ctx.permissions,
+        }
+    }
+
     /// Will this call stop for the user's approval, in the chat's permission mode?
     /// (A guess before the round runs; `permit` decides when the call runs.)
     async fn needs_approval(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> bool {
         if !self.would_ask(ctx, name, args).await {
             return false;
         }
-        if ctx.permissions == PermissionMode::Normal {
+        let mode = self.mode(ctx);
+        if mode == PermissionMode::Normal {
             return true;
         }
         let exists = name == "write_file"
@@ -1048,7 +1072,7 @@ impl Engine {
                 ctx.cwd.join(p).exists()
             });
         let action = self.jess_action(ctx, name, args, exists).await;
-        permissions::preview(ctx.permissions, &action, &ctx.jess_env, &ctx.jess_session.lock().unwrap())
+        permissions::preview(mode, &action, &ctx.jess_env, &ctx.jess_session.lock().unwrap())
     }
 
     /// The call as jess sees it.
@@ -1084,13 +1108,13 @@ impl Engine {
         // forced: the user answers whatever the mode. floor: the user set this to
         // always ask (web_fetch "always", an MCP server on "ask"): auto mode may
         // refuse it, never allow it.
-        let mode = if forced { PermissionMode::Normal } else { ctx.permissions };
+        let mode = if forced { PermissionMode::Normal } else { self.mode(ctx) };
         let mut outcome = {
             let mut session = ctx.jess_session.lock().unwrap();
             permissions::decide(mode, action, &ctx.jess_env, &mut session)
         };
         if forced {
-            outcome = Outcome::Ask { reason: Some("this call was recovered from the model's text after outside content (a web page or MCP result) entered the chat; it may be quoted from that content".into()) };
+            outcome = Outcome::Ask { reason: Some("this call was recovered from the model's text, and a web page or MCP result in this chat contains tool-call markup; it may be quoted from that content".into()) };
         } else if floor && mode == PermissionMode::Auto
             && let Outcome::Run { reason, .. } = &outcome
         {
@@ -1434,7 +1458,7 @@ impl Engine {
                     // Auto mode also judges calls the server's rule lets through once
                     // outside content is in the chat (tighten-only: jess may ask or refuse).
                     let asks = crate::mcp::needs_approval(conn.config(), &tool);
-                    let tainted = ctx.permissions == PermissionMode::Auto && ctx.jess_session.lock().unwrap().tainted();
+                    let tainted = self.mode(ctx) == PermissionMode::Auto && ctx.jess_session.lock().unwrap().tainted();
                     if forced || asks || tainted {
                         let req = ApprovalRequest {
                             command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
@@ -1556,6 +1580,11 @@ fn local_read(tool: &str) -> bool {
 
 /// Results of these tools are content from outside (web pages, MCP servers),
 /// which may carry prompt injection; auto mode gets stricter after them.
+/// Text that salvage would turn into a tool call if the model quoted it.
+fn has_call_markup(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("<tool_call")
+}
+
 fn taints(tool: &str) -> bool {
     matches!(tool, "web_search" | "web_fetch" | "fetch_url") || tool.contains("__")
 }
