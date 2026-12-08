@@ -53,6 +53,18 @@ CREATE TABLE IF NOT EXISTS compactions (
     upto_message_id INTEGER NOT NULL, summary TEXT NOT NULL, messages_covered INTEGER NOT NULL,
     created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS compactions_chat ON compactions(chat_id, id);
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    severity TEXT NOT NULL DEFAULT 'info', title TEXT NOT NULL, target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '', recommendation TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS findings_chat ON findings(chat_id, id);
+CREATE TABLE IF NOT EXISTS pentest_hosts (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    host TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'up', services TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(chat_id, host));
+CREATE INDEX IF NOT EXISTS pentest_hosts_chat ON pentest_hosts(chat_id, id);
 "#;
 
 fn now() -> String {
@@ -159,6 +171,35 @@ fn note_row(r: &rusqlite::Row) -> rusqlite::Result<Note> {
         created_at: r.get(4)?,
         updated_at: r.get(5)?,
         pinned: r.get::<_, i64>(6)? != 0,
+    })
+}
+
+fn finding_row(r: &rusqlite::Row) -> rusqlite::Result<crate::pentest::Finding> {
+    Ok(crate::pentest::Finding {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        severity: r.get(2)?,
+        title: r.get(3)?,
+        target: r.get(4)?,
+        detail: r.get(5)?,
+        recommendation: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+fn host_row(r: &rusqlite::Row) -> rusqlite::Result<crate::pentest::Host> {
+    let svc: String = r.get(7)?;
+    Ok(crate::pentest::Host {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        host: r.get(2)?,
+        label: r.get(3)?,
+        os: r.get(4)?,
+        role: r.get(5)?,
+        status: r.get(6)?,
+        services: serde_json::from_str(&svc).unwrap_or_default(),
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
     })
 }
 
@@ -469,6 +510,101 @@ impl Store {
 
     pub fn pinned_notes(&self) -> Result<Vec<Note>> {
         Ok(self.notes()?.into_iter().filter(|n| n.pinned).collect())
+    }
+
+    // ---- pentest: findings & topology hosts (per chat) ----
+
+    pub fn add_finding(
+        &self,
+        chat_id: i64,
+        severity: &str,
+        title: &str,
+        target: &str,
+        detail: &str,
+        recommendation: &str,
+    ) -> Result<crate::pentest::Finding> {
+        let t = now();
+        let id = self.with(|c| {
+            c.execute(
+                "INSERT INTO findings(chat_id, severity, title, target, detail, recommendation, created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![chat_id, severity, title, target, detail, recommendation, t],
+            )?;
+            Ok(c.last_insert_rowid())
+        })?;
+        Ok(crate::pentest::Finding {
+            id,
+            chat_id,
+            severity: severity.to_string(),
+            title: title.to_string(),
+            target: target.to_string(),
+            detail: detail.to_string(),
+            recommendation: recommendation.to_string(),
+            created_at: t,
+        })
+    }
+
+    pub fn findings(&self, chat_id: i64) -> Result<Vec<crate::pentest::Finding>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, chat_id, severity, title, target, detail, recommendation, created_at
+                 FROM findings WHERE chat_id=?1 ORDER BY id",
+            )?;
+            st.query_map([chat_id], finding_row)?.collect()
+        })
+    }
+
+    pub fn delete_finding(&self, id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM findings WHERE id=?1", [id]))?;
+        Ok(())
+    }
+
+    pub fn clear_findings(&self, chat_id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM findings WHERE chat_id=?1", [chat_id]))?;
+        Ok(())
+    }
+
+    pub fn upsert_host(
+        &self,
+        chat_id: i64,
+        host: &str,
+        label: &str,
+        os: &str,
+        role: &str,
+        status: &str,
+        services: &[crate::pentest::Service],
+    ) -> Result<crate::pentest::Host> {
+        let t = now();
+        let svc = serde_json::to_string(services).unwrap_or_else(|_| "[]".into());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO pentest_hosts(chat_id, host, label, os, role, status, services, created_at, updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)
+                 ON CONFLICT(chat_id, host) DO UPDATE SET
+                   label=?3, os=?4, role=?5, status=?6, services=?7, updated_at=?8",
+                params![chat_id, host, label, os, role, status, svc, t],
+            )
+        })?;
+        let hosts = self.hosts(chat_id)?;
+        hosts
+            .into_iter()
+            .find(|h| h.host == host)
+            .context("host vanished after upsert")
+    }
+
+    pub fn hosts(&self, chat_id: i64) -> Result<Vec<crate::pentest::Host>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, chat_id, host, label, os, role, status, services, created_at, updated_at
+                 FROM pentest_hosts WHERE chat_id=?1 ORDER BY id",
+            )?;
+            st.query_map([chat_id], host_row)?.collect()
+        })
+    }
+
+    pub fn clear_hosts(&self, chat_id: i64) -> Result<()> {
+        self.with(|c| c.execute("DELETE FROM pentest_hosts WHERE chat_id=?1", [chat_id]))?;
+        Ok(())
     }
 
     pub fn delete_note(&self, id: i64) -> Result<()> {

@@ -116,6 +116,7 @@ pub struct ModeView {
 }
 
 pub const PLAIN: &str = "plain";
+pub const PENTEST: &str = "pentest";
 
 /// A mode's tool set: (fs_read, fs_write, memory, notes_write, web, shell, core).
 fn set(fs_read: bool, fs_write: bool, memory: bool, notes_write: bool, web: bool, shell: bool, core: bool) -> ChatTools {
@@ -162,6 +163,18 @@ pub fn builtin_modes() -> Vec<ModeConfig> {
             prompt: prompts::CODE.into(),
             tools: set(true, true, true, false, true, true, true),
             budgets: ModeBudgets { tool_calls: Some(60), total_tokens: Some(65536), wall_seconds: Some(1800), ..Default::default() },
+            shell_writable: true,
+            verify_sources: false,
+        },
+        ModeConfig {
+            id: PENTEST.into(),
+            name: "Pentest".into(),
+            description: prompts::PENTEST_DESC.into(),
+            prompt: prompts::PENTEST.into(),
+            // Networked shell + read/write files (reports, loot) + web (CVE/OSINT)
+            // + planning. Notes-write off: findings go to the pentest panel.
+            tools: set(true, true, true, false, true, true, true),
+            budgets: ModeBudgets { tool_calls: Some(80), total_tokens: Some(98304), wall_seconds: Some(3600), ..Default::default() },
             shell_writable: true,
             verify_sources: false,
         },
@@ -340,6 +353,8 @@ pub struct PromptInputs<'a> {
     pub user_prompt: &'a str,
     pub today: chrono::NaiveDate,
     pub home: &'a Path,
+    /// The chat's engagement scope (pentest mode); `None` elsewhere.
+    pub scope: Option<&'a crate::pentest::Scope>,
 }
 
 fn cap_chars(s: &str, n: usize) -> String {
@@ -360,8 +375,9 @@ fn os_name() -> String {
 }
 
 /// Tool-guidance blocks for the groups whose tools are offered.
-fn guidance(tools: &[String]) -> Vec<(&'static str, &'static str)> {
+fn guidance(tools: &[String], mode_id: &str) -> Vec<(&'static str, &'static str)> {
     let has = |names: &[&str]| tools.iter().any(|t| names.contains(&t.as_str()));
+    let pentest = mode_id == PENTEST;
     let mut g = Vec::new();
     if has(&["web_search", "web_fetch"]) {
         g.push(("Tools: web", prompts::TOOLS_WEB));
@@ -373,7 +389,10 @@ fn guidance(tools: &[String]) -> Vec<(&'static str, &'static str)> {
         g.push(("Tools: files (write)", prompts::TOOLS_FS_WRITE));
     }
     if has(&["run_shell"]) {
-        g.push(("Tools: shell", prompts::TOOLS_SHELL));
+        g.push(("Tools: shell", if pentest { prompts::TOOLS_SHELL_PENTEST } else { prompts::TOOLS_SHELL }));
+    }
+    if has(&["record_finding", "note_host"]) {
+        g.push(("Tools: pentest", prompts::TOOLS_PENTEST));
     }
     if has(&["search_memory", "read_note", "list_notes"]) {
         g.push(("Tools: memory", prompts::TOOLS_MEMORY));
@@ -405,11 +424,20 @@ pub fn assemble(inp: &PromptInputs) -> Vec<Section> {
                 .replace("{home}", &inp.home.display().to_string());
             out.push(("Environment".into(), env));
         }
-        for (name, text) in guidance(inp.tools) {
+        for (name, text) in guidance(inp.tools, &inp.mode.id) {
             out.push((name.into(), text.into()));
         }
         if !inp.mode.prompt.trim().is_empty() {
             out.push((format!("Mode: {}", inp.mode.name), inp.mode.prompt.trim().to_string()));
+        }
+        // Pentest: the engagement scope, right after the mode prompt.
+        if inp.mode.id == PENTEST {
+            let text = match inp.scope {
+                Some(s) if s.unscoped => prompts::PENTEST_SCOPE_OFF.to_string(),
+                Some(s) if !s.raw.is_empty() => prompts::PENTEST_SCOPE.replace("{targets}", &s.raw.join(", ")),
+                _ => prompts::PENTEST_SCOPE_UNSET.to_string(),
+            };
+            out.push(("Scope".into(), text));
         }
         if let Some(w) = inp.workspace {
             let mut t = prompts::WORKSPACE.replace("{path}", &w.display);
@@ -471,6 +499,7 @@ mod tests {
             user_prompt: user,
             today: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             home: Path::new("/home/u"),
+            scope: None,
         }
     }
 

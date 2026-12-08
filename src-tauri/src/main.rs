@@ -111,10 +111,7 @@ impl AppState {
             .mgr
             .get(name)
             .and_then(|s| s.pid)
-            .map(|pid| {
-                let (g, r) = self.sysmon.process_usage(pid);
-                (g.unwrap_or(0), r)
-            })
+            .map(|pid| (self.sysmon.gpu_usage(pid).unwrap_or(0), sysmon::process_mem(pid).held()))
             .unwrap_or((0, 0));
         base.for_model(own)
     }
@@ -124,7 +121,14 @@ impl AppState {
         let snap = self.sysmon.snapshot();
         let gpu = snap.gpus.first();
         let (used, total, gname) = gpu.map(|g| (g.used, g.total, g.name.clone())).unwrap_or((0, 0, String::new()));
-        FreeBase { used, total, gname, headroom: self.settings().vram_headroom_mib * 1024 * 1024, ram_avail: sysmon::ram_available() }
+        FreeBase {
+            used,
+            total,
+            gname,
+            headroom: self.settings().vram_headroom_mib * 1024 * 1024,
+            ram_avail: sysmon::ram_available(),
+            ram_total: snap.ram.total,
+        }
     }
 }
 
@@ -134,14 +138,21 @@ struct FreeBase {
     gname: String,
     headroom: u64,
     ram_avail: u64,
+    ram_total: u64,
 }
 
 impl FreeBase {
-    /// `own` = (GPU, RAM) bytes the model already holds.
+    /// `own` = (GPU, RAM) bytes the model already holds; RAM as
+    /// `ProcMem::held`, i.e. not what MemAvailable already counts.
     fn for_model(&self, own: (u64, u64)) -> (u64, u64, String, u64) {
         let vram_free = (self.total + own.0).saturating_sub(self.used).saturating_sub(self.headroom);
-        (vram_free, self.total, self.gname.clone(), self.ram_avail + own.1)
+        (vram_free, self.total, self.gname.clone(), cap_ram(self.ram_avail + own.1, self.ram_total))
     }
+}
+
+/// Free RAM can't exceed what is installed (0 = unknown, no cap).
+fn cap_ram(free: u64, total: u64) -> u64 {
+    if total == 0 { free } else { free.min(total) }
 }
 
 fn human_params(n: u64) -> String {
@@ -157,7 +168,12 @@ fn human_params(n: u64) -> String {
 struct Loaded {
     name: String,
     vram: u64,
+    /// Resident RAM (VmRSS), for display.
     ram: u64,
+    /// RAM that unloading gives back beyond MemAvailable (`ProcMem::held`),
+    /// for the free-memory maths.
+    #[serde(skip)]
+    ram_held: u64,
     ctx: u64,
     pid: Option<u32>,
     command_line: String,
@@ -175,11 +191,13 @@ fn loaded_llama(st: &AppState) -> Vec<Loaded> {
         .into_iter()
         .filter(|i| !i.embedding)
         .map(|i| {
-            let (gpu, rss) = i.pid.map(|p| st.sysmon.process_usage(p)).unwrap_or((None, 0));
+            let gpu = i.pid.and_then(|p| st.sysmon.gpu_usage(p));
+            let mem = i.pid.map(sysmon::process_mem).unwrap_or_default();
             Loaded {
                 name: i.id,
                 vram: gpu.unwrap_or(0),
-                ram: rss,
+                ram: mem.rss,
+                ram_held: mem.held(),
                 ctx: i.ctx,
                 pid: i.pid,
                 command_line: i.command_line,
@@ -195,6 +213,7 @@ fn loaded_from_ollama(r: RunningModel) -> Loaded {
     Loaded {
         vram: r.size_vram,
         ram: r.size.saturating_sub(r.size_vram),
+        ram_held: r.size.saturating_sub(r.size_vram),
         ctx: r.context_length,
         name: r.name,
         pid: None,
@@ -329,7 +348,7 @@ async fn list_models_llama(st: &AppState) -> CmdResult<Vec<ModelRow>> {
         let settings = st.engine.model_settings(&m.id).unwrap_or_default();
         let mut fit = (None, 0, 0);
         if let Some(h) = &h {
-            let own = loaded.iter().find(|l| l.name == m.id).map(|l| (l.vram, l.ram)).unwrap_or((0, 0));
+            let own = loaded.iter().find(|l| l.name == m.id).map(|l| (l.vram, l.ram_held)).unwrap_or((0, 0));
             let (vram_free, gpu_total, gpu_name, ram_free) = free.for_model(own);
             if let Ok(p) = backend::memory_plan(PlanInputs {
                 settings: &s,
@@ -527,7 +546,7 @@ async fn memory_plan(st: State<'_, AppState>, name: String, settings: ModelSetti
         o.sort_by_key(|l| std::cmp::Reverse(l.idle_secs));
         o.into_iter().take(others.len() + 1 - s.max_loaded_models.max(1)).collect()
     };
-    let (evicted_vram, evicted_ram) = evicted.iter().fold((0, 0), |a, l| (a.0 + l.vram, a.1 + l.ram));
+    let (evicted_vram, evicted_ram) = evicted.iter().fold((0, 0), |a, l| (a.0 + l.vram, a.1 + l.ram_held));
     let mut plan = backend::memory_plan(PlanInputs {
         settings: &s,
         model_settings: &ms,
@@ -536,7 +555,7 @@ async fn memory_plan(st: State<'_, AppState>, name: String, settings: ModelSetti
         vram_free: vram_free + evicted_vram,
         gpu_total,
         gpu_name,
-        ram_free: ram_free + evicted_ram,
+        ram_free: cap_ram(ram_free + evicted_ram, sysmon::ram_total()),
         // The dry run measures free VRAM itself, which a loaded model (this
         // one, or one that will be unloaded first) would distort.
         use_fit_tool: !loaded && evicted.is_empty(),
@@ -1077,6 +1096,65 @@ fn builtin_modes() -> Vec<ModeConfig> {
     harness::builtin_modes()
 }
 
+#[derive(serde::Serialize)]
+struct PentestData {
+    findings: Vec<kestrel_core::pentest::Finding>,
+    hosts: Vec<kestrel_core::pentest::Host>,
+}
+
+#[tauri::command]
+fn pentest_data(st: State<AppState>, chat_id: i64) -> CmdResult<PentestData> {
+    Ok(PentestData {
+        findings: st.store.findings(chat_id).map_err(err)?,
+        hosts: st.store.hosts(chat_id).map_err(err)?,
+    })
+}
+
+#[tauri::command]
+fn delete_finding(st: State<AppState>, id: i64) -> CmdResult<()> {
+    st.store.delete_finding(id).map_err(err)
+}
+
+#[tauri::command]
+fn clear_pentest(st: State<AppState>, chat_id: i64) -> CmdResult<()> {
+    st.store.clear_findings(chat_id).map_err(err)?;
+    st.store.clear_hosts(chat_id).map_err(err)
+}
+
+/// Register + enable the bundled recon MCP server (self-exec of this binary),
+/// listing only the tools whose CLIs are installed. Called when a chat enters
+/// pentest mode, and from the "re-detect tools" button. The server's tools are
+/// only offered to the model in pentest mode (the engine filters them).
+#[tauri::command]
+async fn setup_pentest_tools(st: State<'_, AppState>) -> CmdResult<Value> {
+    use kestrel_core::mcp::{Conn, McpServerConfig};
+    let exe = std::env::current_exe().map_err(err)?.display().to_string();
+    let cfg = McpServerConfig {
+        name: kestrel_core::pentest::RECON_SERVER.to_string(),
+        enabled: true,
+        transport: "stdio".into(),
+        command: exe.clone(),
+        args: vec!["--recon-mcp".into()],
+        approval: "read_only".into(), // read-only recon auto; intrusive tools ask
+        ..Default::default()
+    };
+    let home = dirs::home_dir().unwrap_or_default();
+    match Conn::connect(&cfg, &home).await {
+        Ok(c) => {
+            let tools = c.tools.clone();
+            let mut s = st.engine.app_settings().map_err(err)?;
+            match s.mcp_servers.iter_mut().find(|m| m.name == cfg.name) {
+                Some(existing) => *existing = cfg.clone(),
+                None => s.mcp_servers.push(cfg.clone()),
+            }
+            st.store.set_setting("app", &s).map_err(err)?;
+            st.engine.mcp.sync(&s.mcp_servers, &home).await;
+            Ok(json!({"binary": exe, "server": cfg.name, "tools": tools, "enabled": tools.len(), "error": Value::Null}))
+        }
+        Err(e) => Ok(json!({"binary": exe, "server": cfg.name, "tools": [], "enabled": 0, "error": format!("{e:#}")})),
+    }
+}
+
 #[tauri::command]
 fn default_base_prompt() -> String {
     harness::prompts::BASE.to_string()
@@ -1455,6 +1533,13 @@ fn is_app_url(url: &tauri::Url) -> bool {
 }
 
 fn main() {
+    // Self-exec as the bundled recon MCP server (pentest mode spawns the main
+    // binary with this flag; see setup_pentest_tools). Must run before Tauri.
+    if std::env::args().any(|a| a == "--recon-mcp") {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+        let _ = rt.block_on(kestrel_recon::mcp::serve_stdio());
+        return;
+    }
     let data = match (autotest_name(), std::env::var("KESTREL_DATA_DIR")) {
         (Some(_), Ok(dir)) => std::path::PathBuf::from(dir),
         _ => dirs::data_dir().expect("no data dir").join("kestrel"),
@@ -1512,6 +1597,7 @@ fn main() {
             send_message, rewind_and_send, stop_reply, resolve_approval,
             list_notes, save_note, pin_note, delete_note, list_audit,
             harness_modes, builtin_modes, default_base_prompt, preview_system_prompt, chat_context,
+            pentest_data, delete_finding, clear_pentest, setup_pentest_tools,
             compact_chat, clear_compaction, check_workspace,
             search_library, library_tags, search_hf, hf_quants, hf_token_status, set_hf_token, unlock_hf_token, lock_hf_token, set_hf_passphrase, clear_hf_token,
             list_runtimes, runtime_offers, install_runtime, cancel_runtime_install, runtime_installs, remove_runtime,

@@ -18,6 +18,8 @@ export const app = $state({
   // Layout: sidebar open (else icon rail), chat Controls panel open.
   sidebar: pref('kestrel.sidebar', '1') === '1',
   controls: pref('kestrel.controls', '0') === '1',
+  // Pentest panel (topology + findings) open.
+  pentestPanel: pref('kestrel.pentest', '1') === '1',
   // {id, title} after the sidebar renames a chat, so an open chat view keeps the new title.
   chatTitleChanged: null,
   // Harness modes as the backend resolves them (ModeView[]: built-ins first).

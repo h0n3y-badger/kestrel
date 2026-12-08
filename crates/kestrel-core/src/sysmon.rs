@@ -52,7 +52,13 @@ impl SysMon {
     /// What one process actually holds: (GPU bytes over all NVIDIA GPUs, resident
     /// RAM bytes). GPU is None when the driver can't say (e.g. AMD).
     pub fn process_usage(&self, pid: u32) -> (Option<u64>, u64) {
-        let gpu = self.nvml.as_ref().and_then(|n| {
+        (self.gpu_usage(pid), process_rss(pid))
+    }
+
+    /// GPU bytes one process holds over all NVIDIA GPUs; None when the driver
+    /// can't say (e.g. AMD).
+    pub fn gpu_usage(&self, pid: u32) -> Option<u64> {
+        self.nvml.as_ref().and_then(|n| {
             let n = n.lock().unwrap();
             let mut total = None;
             for i in 0..n.device_count().ok()? {
@@ -66,8 +72,7 @@ impl SysMon {
                 }
             }
             total
-        });
-        (gpu, process_rss(pid))
+        })
     }
 
     fn nvidia(&self) -> Vec<GpuStat> {
@@ -129,31 +134,69 @@ fn amdgpu() -> Vec<GpuStat> {
 /// Resident memory of a process (anonymous + file-backed, i.e. incl. the
 /// mmapped weights that are actually in RAM), bytes.
 pub fn process_rss(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").map(|v| v.trim().trim_end_matches(" kB").trim().parse::<u64>().ok())))
-        .flatten()
+    process_mem(pid).rss
+}
+
+/// A process's resident memory split the way /proc/<pid>/status reports it,
+/// bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcMem {
+    /// VmRSS: everything resident.
+    pub rss: u64,
+    /// RssAnon: heap, KV cache, compute buffers, copied weights.
+    pub anon: u64,
+    /// RssFile: mmapped files in RAM (the model weights with mmap on).
+    pub file: u64,
+    /// RssShmem: shared memory.
+    pub shmem: u64,
+    /// VmLck: mlocked pages (anonymous and file-backed alike).
+    pub locked: u64,
+}
+
+impl ProcMem {
+    pub fn from_status(text: &str) -> Self {
+        let get = |k: &str| kb_field(text, k);
+        Self { rss: get("VmRSS:"), anon: get("RssAnon:"), file: get("RssFile:"), shmem: get("RssShmem:"), locked: get("VmLck:") }
+    }
+
+    /// RAM that unloading this process would give back ON TOP of MemAvailable.
+    /// MemAvailable already counts reclaimable page cache, which includes the
+    /// mmapped weights (RssFile); adding the whole RSS would count those
+    /// twice. Anonymous and shared memory are not in MemAvailable, and neither
+    /// are mlocked file pages (they sit on the unevictable list), so those
+    /// count.
+    pub fn held(&self) -> u64 {
+        let locked_file = self.locked.saturating_sub(self.anon + self.shmem).min(self.file);
+        self.anon + self.shmem + locked_file
+    }
+}
+
+/// Resident memory of a process, split (zeros if it's gone).
+pub fn process_mem(pid: u32) -> ProcMem {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).map(|t| ProcMem::from_status(&t)).unwrap_or_default()
+}
+
+/// A `Key:   123 kB` field of /proc/meminfo or /proc/<pid>/status, bytes.
+fn kb_field(text: &str, key: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<u64>().ok()))
         .unwrap_or(0)
         * 1024
 }
 
 /// RAM the system could still hand out (MemAvailable), bytes.
 pub fn ram_available() -> u64 {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    text.lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:").and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()))
-        .unwrap_or(0)
-        * 1024
+    kb_field(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default(), "MemAvailable:")
+}
+
+/// Installed RAM (MemTotal), bytes.
+pub fn ram_total() -> u64 {
+    kb_field(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default(), "MemTotal:")
 }
 
 fn meminfo() -> (MemStat, MemStat) {
     let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let get = |k: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(k).and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()))
-            .unwrap_or(0)
-            * 1024
-    };
+    let get = |k: &str| kb_field(&text, k);
     let (total, avail) = (get("MemTotal:"), get("MemAvailable:"));
     let (st, sf) = (get("SwapTotal:"), get("SwapFree:"));
     (MemStat { used: total.saturating_sub(avail), total }, MemStat { used: st.saturating_sub(sf), total: st })
@@ -161,6 +204,39 @@ fn meminfo() -> (MemStat, MemStat) {
 
 #[cfg(test)]
 mod tests {
+    use super::ProcMem;
+
+    const K: u64 = 1024;
+
+    #[test]
+    fn held_skips_mmapped_weights() {
+        // llama-server with a 19 GB mmapped model, 3 GB of KV/compute.
+        let s = "Name:\tllama-server\nVmLck:\t       0 kB\nVmRSS:\t22020096 kB\nRssAnon:\t 3145728 kB\nRssFile:\t18874368 kB\nRssShmem:\t       0 kB\n";
+        let m = ProcMem::from_status(s);
+        assert_eq!(m.rss, 22020096 * K);
+        assert_eq!(m.held(), 3145728 * K);
+    }
+
+    #[test]
+    fn held_counts_mlocked_weights() {
+        let s = "VmLck:\t22020096 kB\nVmRSS:\t22020096 kB\nRssAnon:\t 3145728 kB\nRssFile:\t18874368 kB\nRssShmem:\t       0 kB\n";
+        assert_eq!(ProcMem::from_status(s).held(), 22020096 * K);
+    }
+
+    #[test]
+    fn held_ignores_locked_anon_only() {
+        // Pinned anonymous buffers alone must not pull file pages in.
+        let s = "VmLck:\t 1048576 kB\nVmRSS:\t 5242880 kB\nRssAnon:\t 2097152 kB\nRssFile:\t 3145728 kB\nRssShmem:\t       0 kB\n";
+        assert_eq!(ProcMem::from_status(s).held(), 2097152 * K);
+    }
+
+    #[test]
+    fn own_process_reads() {
+        let m = super::process_mem(std::process::id());
+        assert!(m.rss > 0 && m.anon > 0 && m.held() <= m.rss, "{m:?}");
+        assert_eq!(super::process_mem(u32::MAX), ProcMem::default());
+    }
+
     #[test]
     fn snapshot_reads_something() {
         let s = super::SysMon::new().snapshot();

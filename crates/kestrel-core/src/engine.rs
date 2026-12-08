@@ -51,6 +51,8 @@ pub enum TurnEvent {
     Stopped { reason: StopReason, message: String },
     /// Something the user should know that isn't an error (shown inline).
     Notice { message: String },
+    /// Pentest mode recorded a finding or mapped a host: the panel should refresh.
+    Pentest { kind: String },
     /// Transient progress ("Loading model…"); not stored.
     Status { message: String },
     Error { message: String },
@@ -133,6 +135,9 @@ struct Ctx<'a> {
     /// A web page, search result or MCP result in the chat contained `<tool_call>`
     /// markup, so a call recovered from the model's text may be quoted from it.
     quoted_markup: std::sync::atomic::AtomicBool,
+    /// Pentest engagement scope (inactive outside pentest mode). Gates the
+    /// networked shell: out-of-scope commands always ask (see `pentest.rs`).
+    pentest: crate::pentest::Scope,
     /// jess's view of where calls happen, and its per-reply state (taint, denies).
     jess_env: jess::Env,
     jess_session: std::sync::Mutex<jess::Session>,
@@ -165,6 +170,8 @@ struct Setup {
     caps: Vec<String>,
     tools: Option<Vec<Value>>,
     tool_names: Vec<String>,
+    /// The chat's engagement scope (pentest mode); inactive otherwise.
+    pentest: crate::pentest::Scope,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +303,12 @@ impl Engine {
         let workspace = harness::chat_workspace(&policy, &chat.overrides);
         let caps = self.capabilities(&settings, &chat.model).await;
         let mut tools = caps.iter().any(|c| c == "tools").then(|| tools::definitions(&settings));
+        // Pentest tools (record_finding, note_host) are offered only in pentest mode.
+        if mode.id == harness::PENTEST
+            && let Some(t) = tools.as_mut()
+        {
+            t.extend(tools::pentest_defs());
+        }
         if let Some(t) = tools.as_mut()
             && settings.mcp_servers.iter().any(|s| s.enabled)
         {
@@ -303,9 +316,14 @@ impl Engine {
                 sink.emit(chat.id, TurnEvent::Status { message: "Connecting MCP servers…".into() });
                 self.mcp.sync(&settings.mcp_servers, policy.home()).await;
             }
+            let pentest_mode = mode.id == harness::PENTEST;
             t.extend(self.mcp.definitions().await.into_iter().filter(|d| {
                 let name = d["function"]["name"].as_str().unwrap_or_default();
-                name.split_once("__").is_none_or(|(server, _)| chat_tools.mcp_on(server))
+                match name.split_once("__") {
+                    None => true,
+                    // The recon server's tools are offered only in pentest mode.
+                    Some((server, _)) => chat_tools.mcp_on(server) && (pentest_mode || server != crate::pentest::RECON_SERVER),
+                }
             }));
         }
         let tools = tools.filter(|t| !t.is_empty());
@@ -314,7 +332,11 @@ impl Engine {
             .flatten()
             .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
             .collect();
-        Ok(Setup { settings, chat_tools, mode, workspace, eff, caps, tools, tool_names })
+        let pentest = crate::pentest::Scope::from_overrides(
+            mode.id == harness::PENTEST,
+            chat.overrides.get("pentest").unwrap_or(&Value::Null),
+        );
+        Ok(Setup { settings, chat_tools, mode, workspace, eff, caps, tools, tool_names, pentest })
     }
 
     fn sections(&self, setup: &Setup, compaction: Option<&Compaction>) -> Result<Vec<Section>> {
@@ -331,6 +353,7 @@ impl Engine {
             user_prompt: &setup.eff.system_prompt,
             today: chrono::Local::now().date_naive(),
             home: &home,
+            scope: Some(&setup.pentest),
         }))
     }
 
@@ -737,6 +760,7 @@ impl Engine {
             shell_writable,
             n_ctx,
             permissions,
+            pentest: setup.pentest.clone(),
             quoted_markup: quoted_markup.into(),
             jess_env,
             jess_session,
@@ -1344,23 +1368,46 @@ impl Engine {
                     let cmd = arg_str(args, &["command", "cmd"]).context("missing command")?;
                     sandbox::check_command(&cmd)?;
                     let s = &ctx.settings.shell;
+                    let net = ctx.pentest.active;
                     let files = match &ctx.shell_writable {
                         Some(w) => format!("read-only filesystem except {} (writable)", display_path(w, ctx.policy.home())),
                         None => "read-only filesystem".into(),
                     };
-                    let req = ApprovalRequest {
-                        command: Some(cmd.clone()),
-                        details: format!(
-                            "Sandboxed: {files}; home hidden except toolchains and this folder, denylisted secrets masked, repositories read-only; no network, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
-                            s.tmp_size_mb,
-                            s.timeout_secs,
-                            s.max_output_bytes / 1024,
-                            display_path(cwd, ctx.policy.home())
-                        ),
-                        ..Self::approval(ctx, name, "Run this command?")
+                    let netline = if net { "network ON (pentest)" } else { "no network" };
+                    let details = format!(
+                        "Sandboxed: {files}; home hidden except toolchains and this folder, denylisted secrets masked, repositories read-only; {netline}, private /tmp ({} MB), {} s limit, output capped at {} KB, in {}",
+                        s.tmp_size_mb,
+                        s.timeout_secs,
+                        s.max_output_bytes / 1024,
+                        display_path(cwd, ctx.policy.home())
+                    );
+                    // Scope gate (pentest, scoping on): a command that names an
+                    // out-of-scope host always stops for the user, whatever the
+                    // permission mode. In-scope / no target follow the normal path.
+                    let decision = match ctx.pentest.check(&cmd) {
+                        crate::pentest::Verdict::OutOfScope(hosts) => {
+                            let req = ApprovalRequest {
+                                command: Some(cmd.clone()),
+                                details: format!("Out of scope: {}. Scope is {}.\n\n{details}", hosts.join(", "), ctx.pentest.raw.join(", ")),
+                                ..Self::approval(ctx, name, "Run this OUT-OF-SCOPE command?")
+                            };
+                            why = Some(format!("out of scope: {}", hosts.join(", ")));
+                            if self.ask(ctx, req).await {
+                                "approved".to_string()
+                            } else {
+                                return Ok(("denied".into(), declined("the user declined this out-of-scope command")));
+                            }
+                        }
+                        _ => {
+                            let req = ApprovalRequest {
+                                command: Some(cmd.clone()),
+                                details,
+                                ..Self::approval(ctx, name, "Run this command?")
+                            };
+                            gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined to run this command")
+                        }
                     };
-                    let decision = gate!(self.jess_action(ctx, name, args, false).await, req, "the user declined to run this command");
-                    let out = sandbox::run_in(&cmd, ctx.policy, s, cwd, ctx.shell_writable.as_deref()).await?;
+                    let out = sandbox::run_in_net(&cmd, ctx.policy, s, cwd, ctx.shell_writable.as_deref(), net).await?;
                     let mut text = format!("exit code: {}\n", out.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "killed".into()));
                     if out.timed_out {
                         text.push_str(&format!("timed out after {} s\n", s.timeout_secs));
@@ -1379,6 +1426,32 @@ impl Engine {
                         ctx.sink.emit(ctx.chat_id, TurnEvent::Notice { message: format!("Shell: {w}") });
                     }
                     Ok((decision, text))
+                }
+                "record_finding" => {
+                    let severity = arg_str(args, &["severity", "level"]).unwrap_or_else(|| "info".into());
+                    let title = arg_str(args, &["title", "name", "summary"]).context("missing title")?;
+                    let target = arg_str(args, &["target", "host", "url", "asset"]).unwrap_or_default();
+                    let detail = arg_str(args, &["detail", "details", "evidence", "description"]).unwrap_or_default();
+                    let recommendation = arg_str(args, &["recommendation", "remediation", "fix"]).unwrap_or_default();
+                    let f = self.store.add_finding(ctx.chat_id, &severity, &title, &target, &detail, &recommendation)?;
+                    ctx.sink.emit(ctx.chat_id, TurnEvent::Pentest { kind: "finding".into() });
+                    Ok(("auto".into(), format!("recorded finding #{} [{}] {}", f.id, f.severity, f.title)))
+                }
+                "note_host" => {
+                    let host = arg_str(args, &["host", "ip", "address", "name"]).context("missing host")?;
+                    let label = arg_str(args, &["label", "hostname"]).unwrap_or_default();
+                    let os = arg_str(args, &["os", "platform"]).unwrap_or_default();
+                    let role = arg_str(args, &["role", "kind", "type"]).unwrap_or_default();
+                    let status = arg_str(args, &["status", "state"]).unwrap_or_else(|| "up".into());
+                    let services: Vec<crate::pentest::Service> = args
+                        .get("services")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let h = self.store.upsert_host(ctx.chat_id, &host, &label, &os, &role, &status, &services)?;
+                    ctx.sink.emit(ctx.chat_id, TurnEvent::Pentest { kind: "host".into() });
+                    let n = h.services.len();
+                    Ok(("auto".into(), format!("mapped host {}{} ({} service{})", h.host, if h.role.is_empty() { String::new() } else { format!(" [{}]", h.role) }, n, if n == 1 { "" } else { "s" })))
                 }
                 "search_memory" => {
                     let q = arg_str(args, &["query", "q"]).context("missing query")?;
@@ -1558,19 +1631,42 @@ impl Engine {
                         anyhow::bail!("unknown tool {other}; use only the tools listed for this chat")
                     };
                     let mut decision = "auto".to_string();
-                    // Auto mode also judges calls the server's rule lets through once
-                    // outside content is in the chat (tighten-only: jess may ask or refuse).
-                    let asks = crate::mcp::needs_approval(conn.config(), &tool);
-                    let tainted = self.mode(ctx) == PermissionMode::Auto && ctx.jess_session.lock().unwrap().tainted();
-                    if forced || asks || tainted {
+                    // Pentest scope gate for the recon server (its tools run
+                    // unsandboxed with network): a call whose target is out of
+                    // scope always asks, like run_shell.
+                    let scope_bad = (conn.config().name == crate::pentest::RECON_SERVER && ctx.pentest.gating())
+                        .then(|| match ctx.pentest.check_value(args) {
+                            crate::pentest::Verdict::OutOfScope(h) => Some(h),
+                            _ => None,
+                        })
+                        .flatten();
+                    if let Some(hosts) = scope_bad {
                         let req = ApprovalRequest {
                             command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
-                            details: tool.description.chars().take(300).collect(),
-                            ..Self::approval(ctx, other, format!("Run {} on MCP server {}?", tool.name, conn.config().name))
+                            details: format!("Out of scope: {}. Scope is {}.", hosts.join(", "), ctx.pentest.raw.join(", ")),
+                            ..Self::approval(ctx, other, format!("Run {} OUT OF SCOPE on {}?", tool.name, conn.config().name))
                         };
-                        let action = permissions::action(other, args, false, Some((&conn.config().name, &tool.name, tool.read_only)), false);
-                        let floor = conn.config().approval != "auto" && conn.config().approval != "read_only";
-                        decision = gate!(action, req, "the user declined this tool call", floor);
+                        why = Some(format!("out of scope: {}", hosts.join(", ")));
+                        if self.ask(ctx, req).await {
+                            decision = "approved".into();
+                        } else {
+                            return Ok(("denied".into(), declined("the user declined this out-of-scope tool call")));
+                        }
+                    } else {
+                        // Auto mode also judges calls the server's rule lets through once
+                        // outside content is in the chat (tighten-only: jess may ask or refuse).
+                        let asks = crate::mcp::needs_approval(conn.config(), &tool);
+                        let tainted = self.mode(ctx) == PermissionMode::Auto && ctx.jess_session.lock().unwrap().tainted();
+                        if forced || asks || tainted {
+                            let req = ApprovalRequest {
+                                command: Some(serde_json::to_string_pretty(args).unwrap_or_default()),
+                                details: tool.description.chars().take(300).collect(),
+                                ..Self::approval(ctx, other, format!("Run {} on MCP server {}?", tool.name, conn.config().name))
+                            };
+                            let action = permissions::action(other, args, false, Some((&conn.config().name, &tool.name, tool.read_only)), false);
+                            let floor = conn.config().approval != "auto" && conn.config().approval != "read_only";
+                            decision = gate!(action, req, "the user declined this tool call", floor);
+                        }
                     }
                     let (is_err, text) = tokio::select! {
                         r = conn.call(&tool.name, args) => r?,

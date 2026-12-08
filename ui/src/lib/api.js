@@ -50,6 +50,12 @@ export const api = {
   chatContext: (chatId) => invoke('chat_context', { chatId }),
   compactChat: (chatId) => invoke('compact_chat', { chatId }),
   clearCompaction: (chatId) => invoke('clear_compaction', { chatId }),
+  // Pentest mode (crates/kestrel-core/src/pentest.rs): findings list + topology hosts.
+  pentestData: (chatId) => invoke('pentest_data', { chatId }),
+  deleteFinding: (id) => invoke('delete_finding', { id }),
+  clearPentest: (chatId) => invoke('clear_pentest', { chatId }),
+  // Register/enable the bundled recon MCP server; returns the tools whose CLIs are installed.
+  setupPentestTools: () => invoke('setup_pentest_tools'),
   checkWorkspace: (path) => invoke('check_workspace', { path }),
   audit: (limit, filter) => invoke('list_audit', { limit, filter }),
 

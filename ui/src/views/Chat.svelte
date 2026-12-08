@@ -26,6 +26,8 @@
   import ModeMenu from './ModeMenu.svelte';
   import PermissionsMenu from './PermissionsMenu.svelte';
   import WorkspaceChip from './WorkspaceChip.svelte';
+  import PentestBar from './PentestBar.svelte';
+  import PentestPanel from './PentestPanel.svelte';
   import ModelSettingsDialog from './ModelSettingsDialog.svelte';
 
   let current = $state(null); // ChatView from the backend, or a draft (chat.id null)
@@ -61,8 +63,15 @@
   let modelShort = $derived(current?.chat.model.split('/').pop() ?? '');
   let blank = $derived(!!current && !stored.length && !live.length && !running);
   // Things set in the Controls panel (mode, tools and think have their own buttons).
-  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => !['tools', 'think', 'mode', 'permissions'].includes(k)).length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
+  let overrideCount = $derived(Object.keys(current?.chat.overrides ?? {}).filter((k) => !['tools', 'think', 'mode', 'permissions', 'pentest'].includes(k)).length + (current?.chat.system_prompt ? 1 : 0) + (current?.chat.preset_id != null ? 1 : 0));
   let mode = $derived(current ? effectiveMode(current.chat, app.settings, app.modes) : null);
+  let isPentest = $derived(mode?.id === 'pentest');
+  // Findings + topology for the current chat (filled by record_finding/note_host).
+  let pentest = $state({ findings: [], hosts: [] });
+  // Bundled recon MCP tooling available on this machine (installed CLIs).
+  let reconTools = $state([]);
+  let reconError = $state('');
+  let reconSetup = false;
 
   // Context meter: live/chat_context numbers; else the last reply's stats.
   let lastStats = $derived(stored.findLast((i) => i.stats?.ctx_limit)?.stats);
@@ -219,6 +228,8 @@
     running = current.running;
     afterModelChange(current.chat.model);
     refreshContext();
+    refreshPentest();
+    if (current.chat.overrides?.mode === 'pentest') ensureReconTools();
     await tick();
     scrollDown(true);
   }
@@ -265,6 +276,56 @@
     if (isDraft) return;
     await saveChat();
     current = await api.chat(current.chat.id);
+  }
+
+  async function refreshPentest() {
+    const id = current?.chat.id;
+    if (id == null) {
+      pentest = { findings: [], hosts: [] };
+      return;
+    }
+    try {
+      pentest = await api.pentestData(id);
+    } catch (e) {
+      /* chat may have just been deleted */
+    }
+  }
+
+  // Register the bundled recon MCP server and learn which tools are installed.
+  async function ensureReconTools(force = false) {
+    if (reconSetup && !force) return;
+    reconSetup = true;
+    try {
+      const r = await api.setupPentestTools();
+      reconTools = r.tools ?? [];
+      reconError = r.error || '';
+    } catch (e) {
+      reconError = String(e);
+    }
+  }
+
+  // Top-left switch: flip the chat into (or out of) pentest mode. Entering also
+  // turns on auto permissions (so in-scope recon doesn't prompt for every command),
+  // opens the panel, and sets up the recon tooling.
+  function togglePentest() {
+    const o = { ...(current.chat.overrides ?? {}) };
+    if (isPentest) {
+      delete o.mode;
+      delete o.permissions;
+    } else {
+      o.mode = 'pentest';
+      o.permissions = 'auto';
+      if (!o.pentest) o.pentest = { targets: [], unscoped: false };
+      app.pentestPanel = true;
+      savePref('kestrel.pentest', '1');
+      ensureReconTools();
+    }
+    setOverrides(o);
+  }
+
+  function togglePentestPanel() {
+    app.pentestPanel = !app.pentestPanel;
+    savePref('kestrel.pentest', app.pentestPanel ? '1' : '0');
   }
 
   async function setOverrides(o) {
@@ -474,6 +535,11 @@
           if (ev.compacted) refreshContext();
           return;
         }
+        if (ev.type === 'pentest') {
+          // record_finding / note_host: refresh the panel live.
+          refreshPentest();
+          return;
+        }
         // Fast models send hundreds of events a second: apply them in batches, one
         // render and one scroll (layout) per batch instead of per token.
         pending.push(ev);
@@ -488,6 +554,7 @@
         status = '';
         live = keep;
         refreshContext();
+        refreshPentest();
         loadChats();
         refreshModels();
       }),
@@ -506,6 +573,9 @@
   {#if current}
     <section class="conv" class:blank>
       <header class="nav row">
+        <button class="ptoggle" class:on={isPentest} onclick={togglePentest} aria-pressed={isPentest} title={isPentest ? 'Pentest mode on — click to leave' : 'Switch this chat to pentest mode (networked shell, scope, findings)'}>
+          <Icon name="shield" size={15} />Pentest
+        </button>
         <ModelPicker value={current.chat.model} models={chatModels} disabled={running} onpick={setModel} />
         {#if modelLoaded}
           <span class="chip ok" title="{current.chat.model}: {gb(modelLoaded.vram)} VRAM, {gb(modelLoaded.ram)} RAM (measured)"><span class="led"></span>{gb(modelLoaded.vram)}{modelLoaded.ram > 0.5e9 ? ` + ${gb(modelLoaded.ram)} RAM` : ''}</span>
@@ -520,6 +590,18 @@
         </button>
         {#if !isDraft}<button class="icon" onclick={() => askDelete([current.chat.id])} disabled={running} aria-label="Delete chat" title="Delete chat"><Icon name="trash" /></button>{/if}
       </header>
+
+      {#if isPentest}
+        <PentestBar
+          chat={current.chat}
+          onoverrides={setOverrides}
+          findings={pentest.findings.length}
+          hosts={pentest.hosts.length}
+          tools={reconTools.length}
+          panelOpen={app.pentestPanel}
+          ontogglepanel={togglePentestPanel}
+        />
+      {/if}
 
       {#if loadingModel || status}
         <div class="banner info"><span class="spin"></span>{status || `Loading ${loadingModel}…`}</div>
@@ -659,6 +741,21 @@
         <ControlsPanel chat={current.chat} {presets} modelSettings={current.model_settings} {modelInfo} onoverrides={setOverrides} onpreset={setPreset} onsystem={saveSystem} onclose={toggleControls} />
       {/key}
     {/if}
+
+    {#if isPentest && app.pentestPanel}
+      <PentestPanel
+        chat={current.chat}
+        findings={pentest.findings}
+        hosts={pentest.hosts}
+        tools={reconTools}
+        toolsError={reconError}
+        onredetect={() => ensureReconTools(true)}
+        onclose={togglePentestPanel}
+        ondelete={async (id) => { await api.deleteFinding(id); refreshPentest(); }}
+        onclear={async () => { await api.clearPentest(current.chat.id); refreshPentest(); }}
+        onexport={() => toast('Report copied to clipboard')}
+      />
+    {/if}
   {:else if app.modelsLoaded}
     <section class="empty col">
       {#if app.modelsError}
@@ -697,6 +794,18 @@
 
   /* navbar */
   .nav { height: 52px; flex: none; padding: 0 12px 0 10px; gap: 6px; }
+  /* top-left pentest switch */
+  .ptoggle {
+    display: inline-flex; align-items: center; gap: 5px; flex: none;
+    padding: 5px 11px; border-radius: var(--radius-lg); font-size: 12.5px; font-weight: 600;
+    background: var(--bg-3); border: 1px solid var(--line-2); color: var(--text-2); cursor: pointer;
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  .ptoggle:hover { background: var(--bg-4); color: var(--text); }
+  .ptoggle.on {
+    background: color-mix(in srgb, #f38ba8 16%, var(--bg-3));
+    border-color: #f38ba8; color: #f38ba8;
+  }
   .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); padding: 2px 9px; border-radius: var(--radius-pill); background: var(--bg-2); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
   .chip .led { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px var(--ok); }
   .badged { position: relative; }

@@ -157,6 +157,15 @@ pub fn bwrap_args(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig) -> 
 /// writable workspace, its repositories back to read-only, then the denylist
 /// masks, so secrets inside any of them stay masked.
 pub fn bwrap_args_in(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig, writable: Option<&Path>) -> Result<Vec<String>> {
+    bwrap_args_net(cmd, cwd, policy, cfg, writable, false)
+}
+
+/// [`bwrap_args_in`] with an explicit network choice. `network` keeps the host
+/// network namespace (`--share-net`) instead of the isolated, down-loopback-only
+/// one — used only by pentest mode, where the agent must reach its targets.
+/// Everything else about the sandbox is unchanged: filesystem read-only, home
+/// hidden, secrets masked, no new privileges, rlimits.
+pub fn bwrap_args_net(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig, writable: Option<&Path>, network: bool) -> Result<Vec<String>> {
     let tmp = (cfg.tmp_size_mb.max(1) * 1024 * 1024).to_string();
     let small = (16u64 * 1024 * 1024).to_string();
     let home = policy.home().to_path_buf();
@@ -185,6 +194,21 @@ pub fn bwrap_args_in(cmd: &str, cwd: &Path, policy: &Policy, cfg: &ShellConfig, 
     .into_iter()
     .map(String::from)
     .collect();
+    // Pentest mode keeps the host network namespace; --share-net is only valid
+    // together with --unshare-all (above), and undoes its network unshare.
+    if network {
+        a.push("--share-net".into());
+        // /etc is bound read-only, so /etc/resolv.conf is visible — unless it is
+        // a symlink into /run (some resolvers), which the /run tmpfs would hide.
+        // Bind the real target back so name resolution works. --ro-bind-try: no
+        // error if it is absent.
+        if let Ok(real) = Path::new("/etc/resolv.conf").canonicalize()
+            && real.starts_with("/run")
+        {
+            let r = real.display().to_string();
+            a.extend(["--ro-bind-try".into(), r.clone(), r]);
+        }
+    }
     // What of home is visible (bound back); masks elsewhere in home are moot.
     let mut visible: Vec<PathBuf> = Vec::new();
     // Toolchains from home, read-only. Paths are checked like a read: a
@@ -488,10 +512,15 @@ fn checked_writable(policy: &Policy, dir: &Path, cwd: &Path) -> Result<PathBuf> 
 /// `writable` (a directory inside the write allowlist) bound read-write.
 /// Denylisted files inside it stay masked (unreadable and unwritable).
 pub async fn run_in(cmd: &str, policy: &Policy, cfg: &ShellConfig, cwd: &Path, writable: Option<&Path>) -> Result<ShellOutput> {
+    run_in_net(cmd, policy, cfg, cwd, writable, false).await
+}
+
+/// Like [`run_in`], with an explicit network choice (see [`bwrap_args_net`]).
+pub async fn run_in_net(cmd: &str, policy: &Policy, cfg: &ShellConfig, cwd: &Path, writable: Option<&Path>, network: bool) -> Result<ShellOutput> {
     check_command(cmd)?;
     let cwd = checked_cwd(policy, cwd)?;
     let writable = writable.map(|w| checked_writable(policy, w, &cwd)).transpose()?;
-    let args = bwrap_args_in(cmd, &cwd, policy, cfg, writable.as_deref())?;
+    let args = bwrap_args_net(cmd, &cwd, policy, cfg, writable.as_deref(), network)?;
     let watch = writable.as_deref().map(Watch::new);
     let mut out = spawn(&args, cfg).await?;
     if let Some(w) = watch {
@@ -619,6 +648,23 @@ mod tests {
         assert!(!out.stdout.contains("OPEN"), "{out:?}");
         assert_eq!(out.stdout.matches("CLOSED").count(), 3, "{out:?}");
         assert!(out.stdout.contains("DNS-FAIL"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn networked_shell_keeps_the_loopback() {
+        // Pentest mode (network = true) shares the host net namespace: the
+        // sandbox can at least reach loopback and resolve names, where the
+        // default sandbox cannot. (A specific remote host isn't assumed here.)
+        let t = tempdir();
+        let home = t.path().canonicalize().unwrap();
+        let cfg = ShellConfig { cwd: home.display().to_string(), ..Default::default() };
+        let p = test_policy(&home);
+        let args = bwrap_args_net("true", &home, &p, &cfg, None, true).unwrap();
+        assert!(args.contains(&"--share-net".to_string()), "{args:?}");
+        assert!(args.contains(&"--unshare-all".to_string()), "{args:?}");
+        // The default (no network) must not share the net.
+        let off = bwrap_args_net("true", &home, &p, &cfg, None, false).unwrap();
+        assert!(!off.contains(&"--share-net".to_string()), "{off:?}");
     }
 
     #[tokio::test]

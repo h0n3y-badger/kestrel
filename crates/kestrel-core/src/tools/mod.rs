@@ -153,6 +153,40 @@ pub fn definitions(s: &AppSettings) -> Vec<Value> {
     t
 }
 
+/// Pentest-mode tools (offered only in pentest mode, in addition to the groups
+/// above). They write to the chat's findings list and topology; no approval
+/// (they record what the model already found, they don't touch the target).
+pub fn pentest_defs() -> Vec<Value> {
+    vec![
+        func(
+            "record_finding",
+            "Record a confirmed security finding in the user's findings list. Call it as soon as you confirm a weakness, with the evidence from your tool output — don't wait until the end.",
+            json!({
+                "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"], "description": "impact of the finding"},
+                "title": {"type": "string", "description": "short name, e.g. 'Anonymous FTP enabled'"},
+                "target": {"type": "string", "description": "affected host, URL or service, e.g. 192.168.1.10:21"},
+                "detail": {"type": "string", "description": "the evidence: what you ran and what the output showed"},
+                "recommendation": {"type": "string", "description": "how to fix it"}
+            }),
+            &["severity", "title"],
+        ),
+        func(
+            "note_host",
+            "Add or update a host in the engagement topology (the network map). Call it as you discover live hosts and their open ports/services. Calling it again for the same host updates it.",
+            json!({
+                "host": {"type": "string", "description": "the IP or hostname (the node's identity)"},
+                "label": {"type": "string", "description": "optional friendly name"},
+                "os": {"type": "string", "description": "detected OS, if any"},
+                "role": {"type": "string", "description": "what it is, e.g. 'web server', 'router', 'db'"},
+                "status": {"type": "string", "enum": ["up", "down", "unknown"]},
+                "services": {"type": "array", "description": "open services", "items": {"type": "object", "properties": {
+                    "port": {"type": "integer"}, "proto": {"type": "string"}, "name": {"type": "string"}, "product": {"type": "string"}}}}
+            }),
+            &["host"],
+        ),
+    ]
+}
+
 /// Read a string argument, accepting a few common aliases models use.
 pub fn arg_str(args: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| args.get(*k).and_then(|v| v.as_str().map(str::to_string)))
