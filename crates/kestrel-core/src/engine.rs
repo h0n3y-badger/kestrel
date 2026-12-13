@@ -13,7 +13,7 @@ use crate::sandbox;
 use crate::settings::{AppSettings, ChatTools, ModelSettings, PresetValue, Resolved, request_options, resolve_sampling, tool_allowed};
 use crate::store::{Chat as StoredChat, Compaction, Store, StoredMessage};
 use crate::tools::{self, Gate, arg_bool, arg_i64, arg_str, policy::Policy};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -109,6 +109,11 @@ pub trait Approver: Send + Sync {
 pub struct Engine {
     pub store: Arc<Store>,
     pub llama: LlamaCpp,
+    /// The basalt client, kept between calls so it remembers the context
+    /// sizes it learned; replaced when the settings' URL or key change.
+    pub basalt: std::sync::Mutex<Option<Arc<crate::basalt::Basalt>>>,
+    /// The basalt server Kestrel runs itself (`basalt_managed`).
+    pub basalt_srv: crate::basalt_server::Supervisor,
     pub web: crate::web::WebSlot,
     pub mcp: Arc<crate::mcp::Hub>,
     /// Per-chat bytes-per-token, calibrated from real prompt sizes.
@@ -220,16 +225,93 @@ struct Call {
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, llama: LlamaCpp { mgr: Arc::new(Manager::new()) }, web: Default::default(), mcp: Default::default(), ratios: Ratios::default() }
+        Self {
+            store,
+            llama: LlamaCpp { mgr: Arc::new(Manager::new()) },
+            basalt: std::sync::Mutex::new(None),
+            basalt_srv: Default::default(),
+            web: Default::default(),
+            mcp: Default::default(),
+            ratios: Ratios::default(),
+        }
     }
 
+    /// The basalt client for `url`/`key`, created once and reused (it learns
+    /// context sizes); replaced when they change (another server, a restart).
+    fn basalt_client_for(&self, url: &str, key: &str) -> Arc<crate::basalt::Basalt> {
+        let mut g = self.basalt.lock().unwrap();
+        if g.as_ref().map_or(true, |b| b.url() != url.trim_end_matches('/') || b.key() != key) {
+            *g = Some(Arc::new(crate::basalt::Basalt::new(url, key)));
+        }
+        g.as_ref().unwrap().clone()
+    }
+
+    /// The external server's client (Settings → Basalt server and key).
+    fn basalt_external(&self, s: &AppSettings) -> Arc<crate::basalt::Basalt> {
+        let url = if s.basalt_url.trim().is_empty() { crate::basalt::DEFAULT_URL } else { s.basalt_url.trim() };
+        self.basalt_client_for(url, s.basalt_api_key.trim())
+    }
+
+    /// The basalt client, starting Kestrel's own server first when Kestrel runs
+    /// it (`basalt_managed`): its config is written from the packs found and
+    /// each one's settings, and a changed config restarts it (not mid-reply).
+    pub async fn basalt(&self, s: &AppSettings) -> Result<Arc<crate::basalt::Basalt>> {
+        if !s.basalt_managed {
+            return Ok(self.basalt_external(s));
+        }
+        let install = crate::basalt_server::find_install(&s.basalt_dir).with_context(|| {
+            if s.basalt_dir.trim().is_empty() {
+                format!(
+                    "basalt is not installed: run packaging/install-basalt.sh from Kestrel's source (it installs to ~/{}), or set its folder in Settings → Backend",
+                    crate::basalt_server::INSTALL_DIR
+                )
+            } else {
+                format!("no basalt runtime (bin/basalt and serve/) in {}", s.basalt_dir.trim())
+            }
+        })?;
+        let packs = crate::basalt_server::scan_packs(s);
+        if packs.is_empty() {
+            bail!(
+                "no .basalt models found in {} or the Hugging Face cache (hf download <repo> <file>.basalt)",
+                backend::models_dir(s).display()
+            );
+        }
+        let config = crate::basalt_server::config(&packs, |alias| self.model_settings(alias).unwrap_or_default(), s);
+        let busy = self.basalt.lock().unwrap().as_ref().is_some_and(|b| b.busy());
+        let r = self.basalt_srv.ensure(&install, &config, busy).await?;
+        Ok(self.basalt_client_for(&r.url, &r.key))
+    }
+
+    /// The basalt client if its server is up, without starting one (polling,
+    /// unload, answer now). External servers are always "up".
+    pub fn basalt_running(&self, s: &AppSettings) -> Option<Arc<crate::basalt::Basalt>> {
+        if !s.basalt_managed {
+            return Some(self.basalt_external(s));
+        }
+        let r = self.basalt_srv.current()?;
+        Some(self.basalt_client_for(&r.url, &r.key))
+    }
+
+    /// Stop Kestrel's own basalt server (backend switched, app closing).
+    pub async fn stop_basalt(&self) {
+        self.basalt_srv.stop().await;
+    }
+
+    /// Is the llama.cpp backend active (spawns `llama-server` per model)?
+    /// Basalt is a separate running server, not spawned.
     pub fn is_llama(s: &AppSettings) -> bool {
-        s.backend != backend::OLLAMA
+        s.backend == backend::LLAMACPP
     }
 
     /// Start (or reuse) the backend for `model` with its current settings.
     async fn chat_backend(&self, s: &AppSettings, model: &str) -> Result<Chat> {
-        if Self::is_llama(s) {
+        if s.backend == backend::BASALT {
+            // Basalt runs its own server; the client just points at it. The
+            // model is loaded lazily by basalt on the first request (or ahead
+            // of it by `preload`).
+            let _ = model;
+            Ok(Chat::Basalt(self.basalt(s).await?))
+        } else if Self::is_llama(s) {
             let ms = self.model_settings(model)?;
             Ok(Chat::Llama(self.llama.server(s, model, &ms).await?))
         } else {
@@ -239,7 +321,19 @@ impl Engine {
 
     /// What the model supports ("tools", "thinking"); empty = unknown.
     async fn capabilities(&self, s: &AppSettings, model: &str) -> Vec<String> {
-        if Self::is_llama(s) {
+        if s.backend == backend::BASALT {
+            // Basalt's parsers handle tool calls for every model; thinking is
+            // the dialect's effort tiers beyond the "none" switch.
+            let models = match self.basalt(s).await {
+                Ok(b) => b.models().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            let mut caps = vec!["tools".to_string()];
+            if models.iter().find(|m| m.id == model).is_some_and(|m| m.thinking_values().is_some()) {
+                caps.push("thinking".to_string());
+            }
+            caps
+        } else if Self::is_llama(s) {
             backend::find_model(s, model).map(|m| backend::llama_capabilities(&m)).unwrap_or_default()
         } else {
             let show: ShowResponse = Ollama::new(&s.ollama_host).show(model, false).await.unwrap_or_default();
@@ -279,7 +373,11 @@ impl Engine {
     pub async fn preload(&self, model: &str) -> Result<()> {
         let s = self.app_settings()?;
         let ms = self.model_settings(model)?;
-        if Self::is_llama(&s) {
+        if s.backend == backend::BASALT {
+            // Basalt loads the model itself; ask it to load ahead of the first
+            // message (it blocks until the weights are in, like the llama.cpp load).
+            self.basalt(&s).await?.load(model).await
+        } else if Self::is_llama(&s) {
             self.llama.server(&s, model, &ms).await.map(|_| ())
         } else {
             Ollama::new(&s.ollama_host).load(model, &ms.load_options(), json!(s.keep_alive)).await
@@ -377,17 +475,27 @@ impl Engine {
 
     /// The context size of a chat's model, if known without loading it.
     fn known_ctx(&self, s: &AppSettings, model: &str, ms: &ModelSettings) -> u64 {
-        if Self::is_llama(s) {
+        if s.backend == backend::BASALT {
+            // What the server says it runs (learned from /v1/models or /health);
+            // the model's own setting is a fallback while that is unknown.
+            let c = self.basalt.lock().unwrap().as_ref().map_or(0, |b| b.ctx_of(model));
+            let own = if s.basalt_managed { Some(ms.num_ctx.filter(|c| *c > 0).unwrap_or(crate::basalt_server::DEFAULT_CTX)) } else { ms.num_ctx };
+            if c > 0 { c } else { own.unwrap_or(0) }
+        } else if Self::is_llama(s) {
             self.llama.mgr.get(model).map(|srv| *srv.ctx.lock().unwrap()).unwrap_or(0)
         } else {
             ms.num_ctx.unwrap_or(4096)
         }
     }
 
-    fn backend_ctx(backend: &Chat, ms: &ModelSettings) -> u64 {
+    fn backend_ctx(backend: &Chat, model: &str, ms: &ModelSettings) -> u64 {
         match backend {
             Chat::Llama(s) => *s.ctx.lock().unwrap(),
             Chat::Ollama(_) => ms.num_ctx.unwrap_or(4096),
+            Chat::Basalt(b) => {
+                let c = b.ctx_of(model);
+                if c > 0 { c } else { ms.num_ctx.unwrap_or(0) }
+            }
         }
     }
 
@@ -548,7 +656,7 @@ impl Engine {
         let chat = self.store.chat(chat_id)?.context("no such chat")?;
         let setup = self.setup(&chat, None).await?;
         let backend = self.chat_backend(&setup.settings, &chat.model).await?;
-        let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings).max(4096);
+        let n_ctx = Self::backend_ctx(&backend, &chat.model, &setup.eff.model_settings).max(4096);
         let previous = self.store.compaction(chat_id)?;
         let stored = self.uncovered(chat_id, previous.as_ref())?;
         let keep = (n_ctx as f64 * self.ratios.get(chat_id) / 4.0) as usize;
@@ -706,6 +814,8 @@ impl Engine {
             let markup = outside.iter().any(|t| has_call_markup(t));
             (std::sync::Mutex::new(crate::web::seen_set(texts)), !outside.is_empty(), markup)
         };
+        // Basalt has no embeddings endpoint of its own; memory search goes
+        // through Ollama (and fails if none is running).
         let embedder = if Self::is_llama(settings) {
             Embedder::Llama { backend: &self.llama, settings }
         } else {
@@ -735,11 +845,38 @@ impl Engine {
             }
         };
         let is_llama_backend = matches!(backend, Chat::Llama(_));
+        let is_basalt_backend = matches!(backend, Chat::Basalt(_));
         // Ollama loads inside the first request: say so until the first token.
         let mut ollama_cold = !is_llama_backend
+            && settings.backend == backend::OLLAMA
             && ollama.ps().await.map(|ps| !ps.iter().any(|p| p.name == chat.model)).unwrap_or(false);
-        let answer_on_budget = settings.thinking_budget_action == "answer" && is_llama_backend;
-        let n_ctx = Self::backend_ctx(&backend, &setup.eff.model_settings);
+        // Basalt loads the model inside the first request too; the check also
+        // learns the context sizes for the fitter.
+        let mut basalt_cold = if let Chat::Basalt(b) = &backend {
+            b.models()
+                .await
+                .map(|ms| !ms.iter().any(|m| m.id == chat.model && m.status.value == "loaded"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        // Load it now, before the reply's clock starts (a cold load can take
+        // longer than the time limit), and learn the context it runs with.
+        if let (Chat::Basalt(b), true) = (&backend, basalt_cold) {
+            sink.emit(chat_id, TurnEvent::Status { message: format!("Loading {}…", chat.model) });
+            let loaded = tokio::select! {
+                r = b.load(&chat.model) => r,
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while loading")),
+            };
+            if let Err(e) = loaded {
+                sink.emit(chat_id, TurnEvent::Error { message: format!("{e:#}") });
+                return Err(e);
+            }
+            let _ = b.models().await;
+            basalt_cold = false;
+        }
+        let answer_on_budget = settings.thinking_budget_action == "answer" && (is_llama_backend || is_basalt_backend);
+        let n_ctx = Self::backend_ctx(&backend, &chat.model, &setup.eff.model_settings);
         let permissions = permissions::chat_mode(&settings.permission_mode, &chat.overrides);
         let jess_env = permissions::env(policy.home(), setup.workspace.as_ref().map(|w| w.path.clone()), &cwd);
         let mut jess_session = jess::Session::new();
@@ -774,7 +911,11 @@ impl Engine {
         // wall_seconds 0 = no time limit (the deadline branch below is off).
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(b.wall_seconds);
         let mut stats = TurnStats {
-            backend: if Self::is_llama(settings) { "llama.cpp".into() } else { "ollama".into() },
+            backend: match settings.backend.as_str() {
+                backend::LLAMACPP => "llama.cpp".into(),
+                backend::BASALT => "basalt".into(),
+                _ => "ollama".into(),
+            },
             ctx_limit: n_ctx,
             ..Default::default()
         };
@@ -817,7 +958,7 @@ impl Engine {
             }
             let req_bytes = context::request_bytes(&msgs, tools.as_deref());
             let (round_tools, tool_choice) = match (&tools, final_round) {
-                (Some(t), true) if is_llama_backend => (Some(t.clone()), Some("none".to_string())),
+                (Some(t), true) if is_llama_backend || is_basalt_backend => (Some(t.clone()), Some("none".to_string())),
                 (_, true) => (None, None),
                 (t, false) => (t.clone(), None),
             };
@@ -837,7 +978,7 @@ impl Engine {
             let mut stop: Option<StopReason> = None;
             let req_start = Instant::now();
 
-            if std::mem::take(&mut ollama_cold) {
+            if std::mem::take(&mut ollama_cold) || std::mem::take(&mut basalt_cold) {
                 sink.emit(chat_id, TurnEvent::Status { message: format!("Loading {}…", chat.model) });
             }
             let stream = tokio::select! {

@@ -66,6 +66,9 @@ impl AppState {
     fn llama(&self) -> bool {
         Engine::is_llama(&self.settings())
     }
+    fn basalt(&self) -> bool {
+        self.settings().backend == backend::BASALT
+    }
 
     fn header(&self, m: &LocalModel) -> Result<Arc<Header>, String> {
         let mtime = m.path.metadata().and_then(|x| x.modified()).map_err(err)?;
@@ -265,7 +268,13 @@ fn get_settings(st: State<AppState>) -> AppSettings {
 #[tauri::command]
 fn save_settings(st: State<AppState>, settings: AppSettings) -> CmdResult<()> {
     kestrel_core::tools::policy::Policy::new(&settings.policy).map_err(|e| format!("invalid path list: {e}"))?;
-    st.store.set_setting("app", &settings).map_err(err)
+    st.store.set_setting("app", &settings).map_err(err)?;
+    // Kestrel's own basalt server only runs while it is the backend.
+    if settings.backend != backend::BASALT || !settings.basalt_managed {
+        let engine = st.engine.clone();
+        tauri::async_runtime::spawn(async move { engine.stop_basalt().await });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -295,11 +304,60 @@ struct ModelRow {
 
 #[tauri::command]
 async fn list_models(st: State<'_, AppState>) -> CmdResult<Vec<ModelRow>> {
-    if st.llama() {
+    if st.basalt() {
+        list_models_basalt(&st).await
+    } else if st.llama() {
         list_models_llama(&st).await
     } else {
         list_models_ollama(&st).await
     }
+}
+
+/// The models the basalt server has configured (`/v1/models`). Basalt owns
+/// their files and memory, so Kestrel only lists them (plus each one's saved
+/// sampling) and tracks which are loaded.
+async fn list_models_basalt(st: &AppState) -> CmdResult<Vec<ModelRow>> {
+    let s = st.settings();
+    let client = st.engine.basalt(&s).await.map_err(|e| format!("{e:#}"))?;
+    let models = client
+        .models()
+        .await
+        .map_err(|e| format!("basalt not reachable at {}: {e}", client.url()))?;
+    let mut rows = Vec::new();
+    for m in models {
+        let running = (m.status.value == "loaded").then(|| Loaded {
+            name: m.id.clone(),
+            vram: 0,
+            ram: 0,
+            ram_held: 0,
+            ctx: client.ctx_of(&m.id),
+            pid: None,
+            command_line: String::new(),
+            idle_secs: 0,
+            offloaded: None,
+            backend: "basalt".into(),
+        });
+        let settings = st.engine.model_settings(&m.id).unwrap_or_default();
+        rows.push(ModelRow {
+            entry: ModelEntry {
+                name: m.id.clone(),
+                size: 0,
+                digest: String::new(),
+                modified_at: String::new(),
+                details: ModelDetails { format: "gguf".into(), ..Default::default() },
+            },
+            running,
+            disk: None,
+            settings,
+            source: "basalt".into(),
+            path: None,
+            has_mmproj: false,
+            fit: None,
+            fit_vram: 0,
+            fit_ram: 0,
+        });
+    }
+    Ok(rows)
 }
 
 fn ollama_manifests(s: &AppSettings) -> Option<disk::Manifests> {
@@ -447,6 +505,9 @@ async fn geometry(st: &AppState, name: &str) -> CmdResult<Geometry> {
 
 #[tauri::command]
 async fn model_info(st: State<'_, AppState>, name: String) -> CmdResult<ModelInfo> {
+    if st.basalt() {
+        return model_info_basalt(&st, &name).await;
+    }
     if !st.llama() {
         return model_info_ollama(&st, name).await;
     }
@@ -509,6 +570,39 @@ async fn model_info_ollama(st: &AppState, name: String) -> CmdResult<ModelInfo> 
     })
 }
 
+/// What basalt reports about one of its models. Basalt doesn't expose geometry
+/// (layers, training context) over `/v1/models`, so those stay zero; the
+/// thinking tiers come from the dialect's `supported_efforts`.
+async fn model_info_basalt(st: &AppState, name: &str) -> CmdResult<ModelInfo> {
+    let s = st.settings();
+    let client = st.engine.basalt(&s).await.map_err(|e| format!("{e:#}"))?;
+    let models = client
+        .models()
+        .await
+        .map_err(|e| format!("basalt not reachable at {}: {e}", client.url()))?;
+    let m = models.into_iter().find(|m| m.id == name).ok_or("model not found in basalt")?;
+    // Thinking values: off (basalt's `none`), then the effort tiers (or on).
+    let values = m.thinking_values();
+    let caps = if values.is_some() { vec!["tools".to_string(), "thinking".to_string()] } else { vec!["tools".to_string()] };
+    let thinking = values.map(|values| json!({ "values": values, "default": Value::Null }));
+    Ok(ModelInfo {
+        capabilities: caps,
+        thinking,
+        parameters: String::new(),
+        family: String::new(),
+        parameter_size: String::new(),
+        quantization: String::new(),
+        ctx_train: m.context_length.unwrap_or(0),
+        layers: 0,
+        is_moe: false,
+        swa_window: 0,
+        defaults: HashMap::new(),
+        path: None,
+        mmproj: None,
+        source: "basalt".into(),
+    })
+}
+
 #[tauri::command]
 fn save_model_settings(st: State<AppState>, name: String, settings: ModelSettings) -> CmdResult<()> {
     let mut s = settings;
@@ -525,6 +619,9 @@ fn save_model_settings(st: State<AppState>, name: String, settings: ModelSetting
 #[tauri::command]
 async fn memory_plan(st: State<'_, AppState>, name: String, settings: ModelSettings) -> CmdResult<MemoryPlan> {
     let s = st.settings();
+    if s.backend == backend::BASALT {
+        return Err("basalt manages its own memory and context; there is no placement plan for it".into());
+    }
     if !Engine::is_llama(&s) {
         return memory_plan_ollama(&st, &name, &settings).await;
     }
@@ -671,6 +768,36 @@ fn app_kv_type(_st: &AppState) -> String {
 
 #[tauri::command]
 async fn load_model(st: State<'_, AppState>, name: String) -> CmdResult<Loaded> {
+    if st.basalt() {
+        // Basalt loads the model itself (/v1/load blocks until the weights are in);
+        // Kestrel has no view of its memory, so only the context is reported.
+        st.engine.preload(&name).await.map_err(|e| format!("{e:#}"))?;
+        let s = st.settings();
+        let client = st.engine.basalt(&s).await.map_err(|e| format!("{e:#}"))?;
+        let m = client
+            .models()
+            .await
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .find(|m| m.id == name)
+            .ok_or("model did not stay loaded")?;
+        if m.status.value != "loaded" {
+            return Err("model did not stay loaded".into());
+        }
+        let ctx = client.ctx_of(&name);
+        return Ok(Loaded {
+            name,
+            vram: 0,
+            ram: 0,
+            ram_held: 0,
+            ctx,
+            pid: None,
+            command_line: String::new(),
+            idle_secs: 0,
+            offloaded: None,
+            backend: "basalt".into(),
+        });
+    }
     if !st.llama() {
         return load_model_ollama(&st, name).await.map(loaded_from_ollama);
     }
@@ -732,7 +859,13 @@ async fn load_model_ollama(st: &AppState, name: String) -> CmdResult<RunningMode
 
 #[tauri::command]
 async fn unload_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
-    if st.llama() {
+    if st.basalt() {
+        let s = st.settings();
+        match st.engine.basalt_running(&s) {
+            Some(b) => b.unload(&name).await.map_err(|e| format!("{e:#}")),
+            None => Ok(()), // Kestrel's server isn't running: nothing is loaded
+        }
+    } else if st.llama() {
         st.engine.llama.mgr.unload(&name).await;
         Ok(())
     } else {
@@ -742,6 +875,31 @@ async fn unload_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
 
 #[tauri::command]
 async fn running_models(st: State<'_, AppState>) -> CmdResult<Vec<Loaded>> {
+    if st.basalt() {
+        let s = st.settings();
+        // Polled: never starts Kestrel's server, only asks a running one.
+        let Some(client) = st.engine.basalt_running(&s) else { return Ok(Vec::new()) };
+        let models = client.models().await.map_err(|e| format!("{e:#}"))?;
+        return Ok(models
+            .into_iter()
+            .filter(|m| m.status.value == "loaded")
+            .map(|m| {
+                let ctx = client.ctx_of(&m.id);
+                Loaded {
+                    name: m.id,
+                    vram: 0,
+                    ram: 0,
+                    ram_held: 0,
+                    ctx,
+                    pid: None,
+                    command_line: String::new(),
+                    idle_secs: 0,
+                    offloaded: None,
+                    backend: "basalt".into(),
+                }
+            })
+            .collect());
+    }
     if st.llama() {
         Ok(loaded_llama(&st))
     } else {
@@ -761,6 +919,9 @@ struct DeletePreview {
 
 #[tauri::command]
 async fn delete_preview(st: State<'_, AppState>, name: String) -> CmdResult<DeletePreview> {
+    if st.basalt() {
+        return Err("basalt models are configured in the basalt server; remove them there".into());
+    }
     if st.llama() {
         let s = st.settings();
         let all = backend::local_models(&s);
@@ -785,6 +946,9 @@ async fn delete_preview(st: State<'_, AppState>, name: String) -> CmdResult<Dele
 
 #[tauri::command]
 async fn delete_model(st: State<'_, AppState>, name: String) -> CmdResult<()> {
+    if st.basalt() {
+        return Err("basalt models are configured in the basalt server; remove them there".into());
+    }
     if st.llama() {
         st.engine.llama.mgr.unload(&name).await;
         let mut s = st.settings();
@@ -852,13 +1016,37 @@ fn import_gguf(st: State<AppState>, path: String) -> CmdResult<String> {
 /// The last lines a model's llama-server printed.
 #[tauri::command(async)]
 fn server_log(st: State<AppState>, name: String) -> Vec<String> {
+    if st.basalt() {
+        // Kestrel's basalt server (one for every pack); its engine log is in ~/.cache/basalt.
+        return st.engine.basalt_srv.log_tail(400);
+    }
     st.engine.llama.mgr.get(&name).map(|s| s.log_tail(400)).unwrap_or_default()
 }
 
-/// "Answer now": end the model's thinking in the running reply (llama.cpp).
+/// Kestrel's own basalt: runtime found, server state, packs found.
+#[tauri::command(async)]
+fn basalt_status(st: State<AppState>) -> kestrel_core::basalt_server::Status {
+    st.engine.basalt_srv.status(&st.settings())
+}
+
+/// Stop Kestrel's basalt server (it starts again on the next use).
+#[tauri::command]
+async fn basalt_stop(st: State<'_, AppState>) -> CmdResult<()> {
+    st.engine.stop_basalt().await;
+    Ok(())
+}
+
+/// "Answer now": end the model's thinking in the running reply (llama.cpp, basalt).
 #[tauri::command]
 async fn answer_now(st: State<'_, AppState>, chat_id: i64) -> CmdResult<()> {
     let chat = st.store.chat(chat_id).map_err(err)?.ok_or("no such chat")?;
+    if st.basalt() {
+        let s = st.settings();
+        let client = st.engine.basalt_running(&s).ok_or("basalt isn't running")?;
+        let id = client.completion_of(&chat.model).ok_or("nothing is generating")?;
+        client.end_reasoning(&id).await.map_err(|e| format!("{e:#}"))?;
+        return Ok(());
+    }
     let server = st.engine.llama.mgr.get(&chat.model).ok_or("the model isn't running")?;
     let id = server.completion.lock().unwrap().clone().ok_or("nothing is generating")?;
     server.end_reasoning(&id).await.map_err(|e| format!("{e:#}"))
@@ -880,6 +1068,8 @@ struct BackendStatus {
     models_dir: String,
     ollama_store: Option<String>,
     ollama: Option<String>,
+    /// Basalt `/health` summary (None = not the basalt backend or unreachable).
+    basalt: Option<Value>,
 }
 
 #[tauri::command]
@@ -887,6 +1077,25 @@ async fn backend_status(st: State<'_, AppState>) -> CmdResult<BackendStatus> {
     let s = st.settings();
     let sel = kestrel_core::runtime::select(&s).await;
     let rt = sel.as_ref().ok().map(|x| &x.runtime);
+    let basalt = if s.backend == backend::BASALT {
+        match st.engine.basalt_running(&s) {
+            // Kestrel's own server starts on first use, not to show a status.
+            None => Some(json!({"status": "stopped", "error": st.engine.basalt_srv.last_error()})),
+            Some(client) => match client.health().await {
+            Ok(Some(h)) => Some(json!({
+                "status": h.status,
+                "loaded": h.loaded,
+                "loading": h.loading,
+                "model": h.model,
+                "max_context": h.max_context,
+            })),
+            Ok(None) => Some(json!({"status": "starting"})),
+            Err(e) => Some(json!({"status": "unreachable", "error": format!("{e:#}")})),
+            },
+        }
+    } else {
+        None
+    };
     Ok(BackendStatus {
         backend: s.backend.clone(),
         fit_tool: rt.and_then(|r| r.fit_tool.as_ref()).map(|p| p.display().to_string()),
@@ -900,6 +1109,7 @@ async fn backend_status(st: State<'_, AppState>) -> CmdResult<BackendStatus> {
         models_dir: backend::models_dir(&s).display().to_string(),
         ollama_store: if s.use_ollama_store { kestrel_core::library::default_ollama_store().map(|p| p.display().to_string()) } else { None },
         ollama: st.ollama().version().await.ok(),
+        basalt,
     })
 }
 
@@ -1381,7 +1591,8 @@ fn clear_hf_token() -> CmdResult<()> {
 #[tauri::command]
 async fn start_download(st: State<'_, AppState>, name: String) -> CmdResult<()> {
     let s = st.settings();
-    let source = if Engine::is_llama(&s) { Source::Direct { models_dir: backend::models_dir(&s) } } else { Source::Ollama(st.ollama()) };
+    // Ollama pulls through its own API; llama.cpp and basalt download GGUFs directly.
+    let source = if s.backend == backend::OLLAMA { Source::Ollama(st.ollama()) } else { Source::Direct { models_dir: backend::models_dir(&s) } };
     st.downloads.start(source, name);
     Ok(())
 }
@@ -1591,7 +1802,7 @@ fn main() {
             get_settings, save_settings, default_denylist,
             list_models, model_info, save_model_settings, memory_plan, load_model, unload_model,
             running_models, delete_preview, delete_model, import_gguf, server_log,
-            answer_now, backend_status,
+            answer_now, backend_status, basalt_status, basalt_stop,
             list_presets, save_preset, delete_preset,
             list_chats, create_chat, get_chat, update_chat, delete_chat, delete_chats,
             send_message, rewind_and_send, stop_reply, resolve_approval,

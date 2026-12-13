@@ -2,7 +2,7 @@
 
 A desktop app for running local LLMs, in the spirit of LM Studio, on
 [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` (or
-optionally Ollama). Tauri 2 + Svelte 5, with a Rust core. Linux; developed on
+optionally Ollama, or [basalt](docs/basalt.md) on Blackwell GPUs, which Kestrel bundles and runs itself). Tauri 2 + Svelte 5, with a Rust core. Linux; developed on
 Artix with an RTX 5070 Ti.
 
 ## What it does
@@ -114,6 +114,7 @@ outside the allowlist being refused, and a shell that cannot reach the network.
 
 - [docs/harness.md](docs/harness.md): modes, the assembled system prompt, context management, the tool loop, the live eval and its results.
 - [docs/llamacpp.md](docs/llamacpp.md): the llama.cpp backend, memory balancing, what was learned from Jan, measurements.
+- [docs/basalt.md](docs/basalt.md): the basalt backend: the bundled runtime (`packaging/install-basalt.sh`), the config Kestrel writes from the `.basalt` packs it finds, an external server.
 - [docs/web-search.md](docs/web-search.md): kestrel-search (why not SearXNG, speed, safety), web_fetch, the captcha dialog, proxies, MCP servers, standalone use.
 - [docs/phase1-report.md](docs/phase1-report.md): which llama.cpp/Ollama settings actually change speed, measured.
 

@@ -7,7 +7,7 @@
   // separate buttons in the composer.
   import { onMount, tick, untrack } from 'svelte';
   import { api, listen } from '../lib/api.js';
-  import { app, refreshModels, toast, isLlama, savePref } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama, isBasalt, savePref } from '../lib/state.svelte.js';
   import { chatStore, loadChats, askDelete } from '../lib/chats.svelte.js';
   import { itemsFromMessages, applyEvent } from '../lib/transcript.js';
   import { codeSource, renderMarkdown } from '../lib/markdown.js';
@@ -578,8 +578,12 @@
         </button>
         <ModelPicker value={current.chat.model} models={chatModels} disabled={running} onpick={setModel} />
         {#if modelLoaded}
-          <span class="chip ok" title="{current.chat.model}: {gb(modelLoaded.vram)} VRAM, {gb(modelLoaded.ram)} RAM (measured)"><span class="led"></span>{gb(modelLoaded.vram)}{modelLoaded.ram > 0.5e9 ? ` + ${gb(modelLoaded.ram)} RAM` : ''}</span>
-          <button class="icon sm" onclick={unloadModel} disabled={!!modelBusy || running} aria-label="Unload" title={running ? 'Stop the reply first' : `Unload ${current.chat.model}: frees ${gb(modelLoaded.vram)} VRAM, ${gb(modelLoaded.ram)} RAM`}><Icon name="eject" size={16} /></button>
+          {#if isBasalt()}
+            <span class="chip ok" title="{current.chat.model}: loaded by basalt{modelLoaded.ctx ? ` (context ${modelLoaded.ctx})` : ''}"><span class="led"></span>loaded{modelLoaded.ctx ? ` · ${Math.round(modelLoaded.ctx / 1024)}k` : ''}</span>
+          {:else}
+            <span class="chip ok" title="{current.chat.model}: {gb(modelLoaded.vram)} VRAM, {gb(modelLoaded.ram)} RAM (measured)"><span class="led"></span>{gb(modelLoaded.vram)}{modelLoaded.ram > 0.5e9 ? ` + ${gb(modelLoaded.ram)} RAM` : ''}</span>
+          {/if}
+          <button class="icon sm" onclick={unloadModel} disabled={!!modelBusy || running} aria-label="Unload" title={running ? 'Stop the reply first' : isBasalt() ? `Unload ${current.chat.model} from basalt` : `Unload ${current.chat.model}: frees ${gb(modelLoaded.vram)} VRAM, ${gb(modelLoaded.ram)} RAM`}><Icon name="eject" size={16} /></button>
         {:else}
           <button class="pill" onclick={loadModel} disabled={!!modelBusy || !!loadingModel} aria-label="Load" title="Load {current.chat.model} now"><Icon name="play" size={12} />{modelBusy === 'load' || loadingModel ? 'Loading…' : 'Load'}</button>
         {/if}
@@ -720,7 +724,7 @@
                 {#if current.chat.overrides?.think != null}<button class="ghost small" title="Use the model default" onclick={resetThink}>↺</button>{/if}
               </div>
             {/if}
-            {#if thinkingNow && isLlama()}<button class="pill" onclick={answerNow} title="End the thinking and let the model answer now"><Icon name="fast" size={13} />Answer now</button>{/if}
+            {#if thinkingNow && (isLlama() || isBasalt())}<button class="pill" onclick={answerNow} title="End the thinking and let the model answer now"><Icon name="fast" size={13} />Answer now</button>{/if}
             <div class="grow"></div>
             {#if !isDraft && meter}
               <ContextMeter used={meter.used} limit={meter.limit} elided={meter.elided} compaction={current.compaction} compactAt={app.settings?.harness?.context?.auto_compact === false ? 0 : (app.settings?.harness?.context?.compact_at ?? 0.75)} {compacting} {canCompact} oncompact={compact} onviewsummary={() => (showSummary = true)} onundo={undoCompaction} />

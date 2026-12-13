@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
-  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama, isBasalt } from '../lib/state.svelte.js';
   import { gb, ctxLabel } from '../lib/format.js';
   import Modal from '../lib/Modal.svelte';
   import MemoryBar from '../lib/MemoryBar.svelte';
@@ -28,6 +28,9 @@
   const LOAD_KEYS = ['num_ctx', 'num_gpu', 'num_batch', 'num_ubatch', 'num_cpu_moe', 'kv_type', 'flash_attn', 'spec_ngram', 'use_mmproj', 'mlock', 'extra_args'];
 
   let llama = $derived(isLlama());
+  let basalt = $derived(isBasalt());
+  // Kestrel runs basalt itself: context and KV go into the config it writes.
+  let managedBasalt = $derived(basalt && app.settings?.basalt_managed !== false);
   let row = $derived(app.models.find((m) => m.name === selected));
   let loaded = $derived(app.running.find((r) => r.name === selected));
   let dirty = $derived(s && JSON.stringify(s) !== saved);
@@ -49,6 +52,7 @@
 
   function replan(delay = 200) {
     clearTimeout(timer);
+    if (basalt) return; // basalt places its own memory: no plan to show
     timer = setTimeout(async () => {
       if (!selected || !s) return;
       planning = true;
@@ -81,12 +85,13 @@
     try {
       if (dirty) await save();
       const r = await api.loadModel(selected);
-      toast(`Loaded: ${gb(r.vram)} VRAM, ${gb(r.ram)} RAM, context ${ctxLabel(r.ctx)}${r.offloaded ? `, ${r.offloaded[0]}/${r.offloaded[1]} layers on GPU` : ''}.`);
+      if (basalt) toast(`Loaded in basalt, context ${ctxLabel(r.ctx)}.`);
+      else toast(`Loaded: ${gb(r.vram)} VRAM, ${gb(r.ram)} RAM, context ${ctxLabel(r.ctx)}${r.offloaded ? `, ${r.offloaded[0]}/${r.offloaded[1]} layers on GPU` : ''}.`);
       await refreshModels();
       replan(0);
     } catch (e) {
       toast(`Load failed: ${String(e).split('\n')[0]}`);
-      if (llama) openLog();
+      if (llama || managedBasalt) openLog();
     } finally {
       busy = '';
     }
@@ -197,21 +202,59 @@
         <div class="row head">
           <h2 class="grow" title={info?.path ?? ''}>{selected}</h2>
           {#if loaded}
-            <span class="tag ok" title="measured">loaded · {gb(loaded.vram)} VRAM · {gb(loaded.ram)} RAM · ctx {ctxLabel(loaded.ctx)}</span>
+            {#if basalt}
+              <span class="tag ok" title="loaded by basalt">loaded{loaded.ctx ? ` · ctx ${ctxLabel(loaded.ctx)}` : ''}</span>
+            {:else}
+              <span class="tag ok" title="measured">loaded · {gb(loaded.vram)} VRAM · {gb(loaded.ram)} RAM · ctx {ctxLabel(loaded.ctx)}</span>
+            {/if}
             <button onclick={unload} disabled={!!busy}>Unload</button>
           {/if}
-          {#if llama}<button onclick={openLog} title="What llama-server printed">Log</button>{/if}
+          {#if llama}<button onclick={openLog} title="What llama-server printed">Log</button>{:else if managedBasalt}<button onclick={openLog} title="What Kestrel's basalt server printed">Log</button>{/if}
           <button class="primary" onclick={load} disabled={!!busy || plan?.verdict === 'too_big'}>{busy === 'load' ? 'Loading…' : loaded ? (loadParamsChanged ? 'Save & reload' : 'Reload') : 'Load'}</button>
-          <button class="danger" onclick={() => askDelete(selected)} disabled={!!busy}>{row?.source === 'import' ? 'Remove…' : 'Delete…'}</button>
+          {#if !basalt}<button class="danger" onclick={() => askDelete(selected)} disabled={!!busy}>{row?.source === 'import' ? 'Remove…' : 'Delete…'}</button>{/if}
         </div>
         {#if info}
           <div class="row tags">
             {#each info.capabilities as c}<span class="tag {c === 'thinking' ? 'think' : c === 'tools' ? 'accent' : ''}">{c}</span>{/each}
             {#if info.mmproj}<span class="tag">vision</span>{/if}
-            <span class="faint small">{info.family} · {info.parameter_size} · {info.quantization} · {info.layers} layers · trained context {ctxLabel(info.ctx_train)}{info.is_moe ? ' · mixture of experts' : ''}{info.swa_window ? ` · sliding window ${info.swa_window}` : ''}</span>
+            {#if basalt}
+              <span class="faint small">basalt pack{info.ctx_train ? ` · context ${ctxLabel(info.ctx_train)}` : ''}</span>
+            {:else}
+              <span class="faint small">{info.family} · {info.parameter_size} · {info.quantization} · {info.layers} layers · trained context {ctxLabel(info.ctx_train)}{info.is_moe ? ' · mixture of experts' : ''}{info.swa_window ? ` · sliding window ${info.swa_window}` : ''}</span>
+            {/if}
           </div>
         {/if}
 
+        {#if managedBasalt}
+          <div class="card pad col">
+            <div class="section-title">Memory (changes restart basalt and reload the model)</div>
+            <div class="grid2">
+              <div>
+                <div class="row">
+                  <label class="grow" for="bctx">Context length</label>
+                  <label class="chk"><input type="checkbox" checked={s.num_ctx == null} onchange={(e) => setLoad('num_ctx', e.currentTarget.checked ? null : 131072)} /> Default</label>
+                  <span class="mono">{ctxLabel(s.num_ctx ?? 131072)}</span>
+                </div>
+                <input id="bctx" type="range" min="8192" max={1048576} step="8192" value={s.num_ctx ?? 131072} disabled={s.num_ctx == null} oninput={(e) => setLoad('num_ctx', Number(e.currentTarget.value))} />
+                <div class="faint small">Every token of context holds KV cache on the GPU; basalt moves experts to RAM to make room.</div>
+              </div>
+              <div>
+                <label for="bkv">KV cache</label>
+                <select id="bkv" value={s.kv_type ?? ''} onchange={(e) => setLoad('kv_type', e.currentTarget.value || null)}>
+                  <option value="">default (int8 on Qwen4, else the model's)</option>
+                  {#each ['fp16', 'int8', 'nvfp4', 'k8v4', 'k8v5', 'fp8'] as k}<option value={k}>{k}</option>{/each}
+                </select>
+                <div class="faint small">Each model takes its own formats; basalt names them if it refuses one (see Log).</div>
+              </div>
+            </div>
+            <p class="faint small">Basalt places experts in VRAM and RAM itself. Kestrel writes these into the config of the basalt server it runs.</p>
+          </div>
+        {:else if basalt}
+          <div class="card pad col">
+            <div class="section-title">Memory</div>
+            <p class="faint small">This basalt server is configured where it runs (its config file) — memory settings here don't apply. Sampling and limits below do.</p>
+          </div>
+        {:else}
         <div class="card pad col">
           <div class="row"><div class="section-title grow">Memory (changes reload the model)</div>{#if planning}<span class="faint small">checking…</span>{/if}</div>
           <div class="grid2">
@@ -299,6 +342,7 @@
           </div>
           <MemoryBar {plan} {loaded} />
         </div>
+        {/if}
 
         <div class="card pad col">
           <div class="section-title">Default sampling (chats and presets can override)</div>

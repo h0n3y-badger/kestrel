@@ -3,7 +3,7 @@
   // Per model (shared by every chat on it); the Models page has the rest.
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
-  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama, isBasalt } from '../lib/state.svelte.js';
   import { gb, ctxLabel } from '../lib/format.js';
   import Modal from '../lib/Modal.svelte';
   import MemoryBar from '../lib/MemoryBar.svelte';
@@ -12,6 +12,9 @@
   let { model, modelInfo, running = false, onclose } = $props();
 
   let llama = $derived(isLlama());
+  let basalt = $derived(isBasalt());
+  // Kestrel runs basalt: context and KV go into the config it writes.
+  let managed = $derived(basalt && app.settings?.basalt_managed !== false);
   let loaded = $derived(app.running.find((r) => r.name === model));
   let ms = $state(null);
   let saved = $state('');
@@ -29,6 +32,7 @@
 
   function replan(delay = 200) {
     clearTimeout(timer);
+    if (basalt) return; // basalt places its own memory
     timer = setTimeout(async () => {
       plan = await api.memoryPlan(model, $state.snapshot(ms)).catch(() => null);
     }, delay);
@@ -56,7 +60,7 @@
       if (reload) {
         if (loaded) await api.unloadModel(model);
         const r = await api.loadModel(model);
-        toast(`Loaded ${model}: ${gb(r.vram)} VRAM, ${gb(r.ram)} RAM, context ${ctxLabel(r.ctx)}.`);
+        toast(basalt ? `Loaded ${model} in basalt, context ${ctxLabel(r.ctx)}.` : `Loaded ${model}: ${gb(r.vram)} VRAM, ${gb(r.ram)} RAM, context ${ctxLabel(r.ctx)}.`);
       } else {
         toast(!loadChanged ? 'Saved. Applies from the next message.' : loaded ? 'Saved. Reload the model to apply.' : 'Saved. Applies when the model next loads.');
       }
@@ -78,6 +82,27 @@
   {#if ms}
     <div class="col body">
       <p class="faint small">Per model: every chat using {model} gets these. Memory settings reload the model; limits apply from the next message.</p>
+      {#if managed}
+        <div class="grid2">
+          <div>
+            <div class="row">
+              <label class="grow" for="q-bctx">Context length</label>
+              <label class="chk"><input type="checkbox" checked={ms.num_ctx == null} onchange={(e) => setLoad('num_ctx', e.currentTarget.checked ? null : 131072)} /> Default</label>
+              <span class="mono">{ctxLabel(ms.num_ctx ?? 131072)}</span>
+            </div>
+            <input id="q-bctx" type="range" min="8192" max={1048576} step="8192" value={ms.num_ctx ?? 131072} disabled={ms.num_ctx == null} oninput={(e) => setLoad('num_ctx', Number(e.currentTarget.value))} />
+          </div>
+          <label class="stack">KV cache
+            <select value={ms.kv_type ?? ''} onchange={(e) => setLoad('kv_type', e.currentTarget.value || null)}>
+              <option value="">default (int8 on Qwen4)</option>
+              {#each ['fp16', 'int8', 'nvfp4', 'k8v4', 'k8v5', 'fp8'] as k}<option value={k}>{k}</option>{/each}
+            </select>
+          </label>
+        </div>
+        <p class="faint small">Changing these restarts Kestrel's basalt server; basalt places experts in VRAM and RAM itself.</p>
+      {:else if basalt}
+        <p class="faint small">This basalt server is configured where it runs; only the limits below apply here.</p>
+      {:else}
       <div>
         <div class="row">
           <label class="grow" for="q-ctx">Context length</label>
@@ -112,6 +137,7 @@
         </div>
       {/if}
       <MemoryBar {plan} {loaded} />
+      {/if}
       <div class="section-title">Thinking and reply limits</div>
       <ModelLimits budgets={ms.budgets} set={setBudget} compact />
     </div>

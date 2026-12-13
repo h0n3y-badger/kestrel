@@ -14,6 +14,7 @@ export const app = $state({
   backend: null,
   ollamaVersion: '',
   ollamaDown: false,
+  basaltDown: false,
   toast: '',
   // Layout: sidebar open (else icon rail), chat Controls panel open.
   sidebar: pref('kestrel.sidebar', '1') === '1',
@@ -40,7 +41,10 @@ export function savePref(key, value) {
   } catch {}
 }
 
-export const isLlama = () => (app.settings?.backend ?? 'llamacpp') !== 'ollama';
+export const backendKind = () => app.settings?.backend ?? 'llamacpp';
+export const isLlama = () => backendKind() === 'llamacpp';
+export const isOllama = () => backendKind() === 'ollama';
+export const isBasalt = () => backendKind() === 'basalt';
 
 export async function refreshModels() {
   try {
@@ -86,12 +90,14 @@ export function startPolling() {
     } catch {}
     try {
       app.running = await api.running();
-      if (!isLlama()) {
+      if (isOllama()) {
         if (app.ollamaDown || !app.ollamaVersion) app.ollamaVersion = await api.ollamaStatus();
       }
       app.ollamaDown = false;
+      app.basaltDown = false;
     } catch {
-      app.ollamaDown = !isLlama();
+      app.ollamaDown = isOllama();
+      app.basaltDown = isBasalt();
       app.running = [];
     }
   };

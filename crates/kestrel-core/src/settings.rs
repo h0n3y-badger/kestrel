@@ -235,7 +235,7 @@ pub fn tool_allowed(s: &AppSettings, chat: &ChatTools, name: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
-    /// "llamacpp" (default) or "ollama".
+    /// "llamacpp" (default), "ollama" or "basalt".
     pub backend: String,
     /// llama-server binary ("" = find one); a custom path wins over found runtimes.
     pub llama_server: String,
@@ -265,6 +265,16 @@ pub struct AppSettings {
     /// answer; llama.cpp) or "stop".
     pub thinking_budget_action: String,
     pub ollama_host: String,
+    /// Kestrel runs basalt itself (the bundled runtime, a config written from
+    /// the `.basalt` packs it finds); off = connect to `basalt_url`.
+    pub basalt_managed: bool,
+    /// The basalt runtime folder (holding `bin/basalt`); "" = find it
+    /// (`~/.local/opt/basalt-kestrel`, then `PATH`).
+    pub basalt_dir: String,
+    /// External basalt server base URL ("" = `basalt::DEFAULT_URL`).
+    pub basalt_url: String,
+    /// External basalt server's API key (`--api-key`), if it has one.
+    pub basalt_api_key: String,
     pub policy: PolicyConfig,
     pub shell: ShellConfig,
     pub repetition: RepetitionConfig,
@@ -317,6 +327,10 @@ impl Default for AppSettings {
             fit_ctx_min: 8192,
             thinking_budget_action: "answer".into(),
             ollama_host: crate::ollama::DEFAULT_HOST.into(),
+            basalt_managed: true,
+            basalt_dir: String::new(),
+            basalt_url: crate::basalt::DEFAULT_URL.into(),
+            basalt_api_key: String::new(),
             policy: PolicyConfig::default(),
             shell: ShellConfig::default(),
             repetition: RepetitionConfig::default(),

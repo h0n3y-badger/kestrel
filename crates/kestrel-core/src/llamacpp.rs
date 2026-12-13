@@ -529,7 +529,7 @@ impl Server {
                 .unwrap_or(text);
             bail!("llama-server: {status}: {msg}");
         }
-        let mut state = SseState::default();
+        let mut state = SseState { source: "llama-server", ..Default::default() };
         let lines = sse_lines(resp.bytes_stream());
         let current = self.completion.clone();
         *current.lock().unwrap() = None;
@@ -605,7 +605,7 @@ pub fn openai_request(req: &ChatRequest) -> Value {
     Value::Object(b)
 }
 
-fn openai_messages(msgs: &[Message]) -> Vec<Value> {
+pub(crate) fn openai_messages(msgs: &[Message]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut pending_ids: VecDeque<String> = VecDeque::new();
     let mut n = 0usize;
@@ -649,26 +649,35 @@ fn openai_messages(msgs: &[Message]) -> Vec<Value> {
 }
 
 #[derive(Default)]
-struct PartialCall {
-    id: Option<String>,
-    name: String,
-    args: String,
+pub(crate) struct PartialCall {
+    pub(crate) id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) args: String,
 }
 
 #[derive(Default)]
-struct SseState {
-    calls: Vec<PartialCall>,
-    finish: Option<String>,
-    id: Option<String>,
-    id_sent: bool,
-    done: bool,
+pub(crate) struct SseState {
+    pub(crate) calls: Vec<PartialCall>,
+    pub(crate) finish: Option<String>,
+    pub(crate) id: Option<String>,
+    pub(crate) id_sent: bool,
+    pub(crate) done: bool,
+    /// OpenAI `usage` of the final chunk (basalt has no `timings`).
+    pub(crate) usage: Option<Value>,
+    /// Names the server in stream errors ("llama-server", "basalt").
+    pub(crate) source: &'static str,
 }
 
 impl SseState {
-    fn feed(&mut self, line: &str) -> Vec<Result<ChatChunk>> {
+    pub(crate) fn feed(&mut self, line: &str) -> Vec<Result<ChatChunk>> {
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { return vec![] };
-        if data == "[DONE]" || self.done {
+        if self.done {
             return vec![];
+        }
+        if data == "[DONE]" {
+            // A server that ends without a `timings` or usage chunk still gets its
+            // final chunk: the calls it streamed and how the reply stopped.
+            return vec![Ok(self.finish_chunk(None))];
         }
         let v: Value = match serde_json::from_str(data) {
             Ok(v) => v,
@@ -676,7 +685,8 @@ impl SseState {
         };
         if let Some(err) = v.get("error") {
             let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
-            return vec![Err(anyhow::anyhow!("llama-server: {msg}"))];
+            let src = if self.source.is_empty() { "llama-server" } else { self.source };
+            return vec![Err(anyhow::anyhow!("{src}: {msg}"))];
         }
         let mut out = Vec::new();
         if self.id.is_none() {
@@ -719,44 +729,67 @@ impl SseState {
                 self.finish = Some(f.to_string());
             }
         }
-        // The final chunk carries `timings` (and `usage` with include_usage).
-        if let Some(t) = v.get("timings").filter(|_| self.finish.is_some() || v["choices"].as_array().is_some_and(|c| c.is_empty())) {
-            self.done = true;
-            let calls: Vec<ToolCall> = self
-                .calls
-                .drain(..)
-                .filter(|c| !c.name.is_empty())
-                .map(|c| ToolCall {
-                    id: c.id,
-                    function: ToolCallFunction {
-                        name: c.name,
-                        arguments: serde_json::from_str(&c.args).unwrap_or_else(|_| if c.args.trim().is_empty() { json!({}) } else { Value::String(c.args) }),
-                    },
-                })
-                .collect();
-            let u = |k: &str| t[k].as_f64().unwrap_or(0.0);
-            let cached = u("cache_n") as u64;
-            let fresh = u("prompt_n") as u64;
-            out.push(Ok(ChatChunk {
-                message: (!calls.is_empty()).then(|| Message { role: "assistant".into(), tool_calls: Some(calls), ..Default::default() }),
-                done: true,
-                done_reason: self.finish.clone(),
-                prompt_eval_count: Some(fresh + cached),
-                prompt_eval_cached_count: Some(cached),
-                prompt_eval_duration: Some((u("prompt_ms") * 1e6) as u64),
-                eval_count: Some(u("predicted_n") as u64),
-                eval_duration: Some((u("predicted_ms") * 1e6) as u64),
-                draft_n: t["draft_n"].as_u64(),
-                draft_accepted: t["draft_n_accepted"].as_u64(),
-                completion_id: self.id.clone(),
-                ..Default::default()
-            }));
+        let usage_only = v["choices"].as_array().is_some_and(|c| c.is_empty());
+        // `stream_options.include_usage`: a usage object of its own (basalt), or on
+        // the final chunk (llama.cpp).
+        if usage_only && let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            self.usage = Some(u.clone());
+        }
+        // The final chunk carries `timings` (llama.cpp, or basalt passing them
+        // through); basalt's usage-only chunk closes the stream instead.
+        if let Some(t) = v.get("timings").filter(|_| self.finish.is_some() || usage_only) {
+            out.push(Ok(self.finish_chunk(Some(t))));
+        } else if usage_only && self.finish.is_some() {
+            out.push(Ok(self.finish_chunk(None)));
         }
         out
     }
+
+    /// The stream's last chunk: the tool calls assembled, how it stopped, and the
+    /// token counts (`timings` when present, else OpenAI `usage`).
+    fn finish_chunk(&mut self, timings: Option<&Value>) -> ChatChunk {
+        self.done = true;
+        let calls: Vec<ToolCall> = self
+            .calls
+            .drain(..)
+            .filter(|c| !c.name.is_empty())
+            .map(|c| ToolCall {
+                id: c.id,
+                function: ToolCallFunction {
+                    name: c.name,
+                    arguments: serde_json::from_str(&c.args).unwrap_or_else(|_| if c.args.trim().is_empty() { json!({}) } else { Value::String(c.args) }),
+                },
+            })
+            .collect();
+        let mut chunk = ChatChunk {
+            message: (!calls.is_empty()).then(|| Message { role: "assistant".into(), tool_calls: Some(calls), ..Default::default() }),
+            done: true,
+            done_reason: self.finish.clone(),
+            completion_id: self.id.clone(),
+            ..Default::default()
+        };
+        if let Some(t) = timings {
+            let u = |k: &str| t[k].as_f64().unwrap_or(0.0);
+            let cached = u("cache_n") as u64;
+            let fresh = u("prompt_n") as u64;
+            chunk.prompt_eval_count = Some(fresh + cached);
+            chunk.prompt_eval_cached_count = Some(cached);
+            chunk.prompt_eval_duration = Some((u("prompt_ms") * 1e6) as u64);
+            chunk.eval_count = Some(u("predicted_n") as u64);
+            chunk.eval_duration = Some((u("predicted_ms") * 1e6) as u64);
+            chunk.draft_n = t["draft_n"].as_u64();
+            chunk.draft_accepted = t["draft_n_accepted"].as_u64();
+        } else if let Some(u) = &self.usage {
+            // Token counts without timings: no speeds, but the budget maths works.
+            chunk.prompt_eval_count = u["prompt_tokens"].as_u64();
+            chunk.prompt_eval_cached_count = u["prompt_tokens_details"]["cached_tokens"].as_u64();
+            chunk.eval_count = u["completion_tokens"].as_u64();
+        }
+        chunk
+    }
 }
 
-fn sse_lines<S, B>(bytes: S) -> impl futures_util::Stream<Item = Result<String>>
+pub(crate) fn sse_lines<S, B>(bytes: S) -> impl futures_util::Stream<Item = Result<String>>
 where
     S: futures_util::Stream<Item = reqwest::Result<B>> + Send + 'static,
     B: AsRef<[u8]>,

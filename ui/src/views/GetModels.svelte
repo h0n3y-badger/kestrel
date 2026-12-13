@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, listen } from '../lib/api.js';
-  import { app, refreshModels, toast, isLlama } from '../lib/state.svelte.js';
+  import { app, refreshModels, toast, isLlama, isOllama } from '../lib/state.svelte.js';
   import { gb, bytes, rate, duration } from '../lib/format.js';
   import HfTokenCard from './HfTokenCard.svelte';
 
@@ -103,7 +103,7 @@
     <input class="grow" placeholder={source === 'ollama' ? 'Search models, e.g. qwen3, gemma, coder' : 'Search GGUF repos, e.g. Qwen3 8B'} bind:value={query} onkeydown={(e) => e.key === 'Enter' && search()} />
     <button class="primary" onclick={search} disabled={searching}>{searching ? 'Searching…' : 'Search'}</button>
   </div>
-  {#if source === 'hf' && isLlama()}<HfTokenCard compact />{/if}
+  {#if source === 'hf' && !isOllama()}<HfTokenCard compact />{/if}
   {#if error}<div class="error-box">{error}</div>{/if}
 
   <div class="panes row grow">
@@ -158,7 +158,7 @@
 
   {#if Object.keys(downloads).length}
     <div class="dl card">
-      <div class="section-title">Downloads <span class="faint">({isLlama() ? 'direct, 8 parallel streams per file, sha256-checked' : '16 parallel streams per file via Ollama'}; pausing keeps what is downloaded)</span></div>
+      <div class="section-title">Downloads <span class="faint">({!isOllama() ? 'direct, 8 parallel streams per file, sha256-checked' : '16 parallel streams per file via Ollama'}; pausing keeps what is downloaded)</span></div>
       {#each Object.values(downloads) as d (d.name)}
         {@const p = d.total ? (d.completed / d.total) * 100 : 0}
         <div class="drow row">

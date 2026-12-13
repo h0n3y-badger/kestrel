@@ -1,6 +1,8 @@
-//! The inference backend a chat runs on: llama.cpp (default) or Ollama.
-//! Both produce the same chunk stream, so the engine's safeguards are shared.
+//! The inference backend a chat runs on: llama.cpp (default), Ollama, or a
+//! running basalt server. All produce the same chunk stream, so the engine's
+//! safeguards are shared.
 
+use crate::basalt::Basalt;
 use crate::gguf;
 use crate::library::{self, LocalModel};
 use crate::llamacpp::{self, LoadSpec, Manager, Server};
@@ -13,6 +15,7 @@ use std::sync::Arc;
 
 pub const LLAMACPP: &str = "llamacpp";
 pub const OLLAMA: &str = "ollama";
+pub const BASALT: &str = "basalt";
 
 /// Where Kestrel keeps downloaded models.
 pub fn models_dir(s: &AppSettings) -> PathBuf {
@@ -345,6 +348,7 @@ pub async fn memory_plan(mut p: PlanInputs<'_>) -> Result<MemoryPlan> {
 pub enum Chat {
     Ollama(Ollama),
     Llama(Arc<Server>),
+    Basalt(Arc<Basalt>),
 }
 
 impl Chat {
@@ -352,14 +356,16 @@ impl Chat {
         match self {
             Chat::Ollama(o) => o.chat_stream(req).await,
             Chat::Llama(s) => s.chat_stream(req).await,
+            Chat::Basalt(b) => b.chat_stream(req).await,
         }
     }
 
-    /// Ask the model to finish thinking and answer (llama.cpp only).
+    /// Ask the model to finish thinking and answer (llama.cpp and basalt).
     pub async fn end_reasoning(&self, completion_id: &str) -> Result<bool> {
         match self {
             Chat::Ollama(_) => Ok(false),
             Chat::Llama(s) => s.end_reasoning(completion_id).await.map(|_| true),
+            Chat::Basalt(b) => b.end_reasoning(completion_id).await.map(|_| true),
         }
     }
 }

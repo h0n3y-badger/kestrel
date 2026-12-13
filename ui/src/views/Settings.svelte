@@ -7,6 +7,7 @@
   import HarnessSettings from './HarnessSettings.svelte';
   import HfTokenCard from './HfTokenCard.svelte';
   import RuntimeSettings from './RuntimeSettings.svelte';
+  import BasaltSettings from './BasaltSettings.svelte';
 
   import Icon from '../lib/Icon.svelte';
 
@@ -84,14 +85,15 @@
       <div class="card pad col">
         <div class="section-title">Backend</div>
         <div class="row seg">
-          <button class:on={s.backend !== 'ollama'} onclick={() => (s.backend = 'llamacpp')}>llama.cpp (llama-server)</button>
+          <button class:on={s.backend === 'llamacpp'} onclick={() => (s.backend = 'llamacpp')}>llama.cpp (llama-server)</button>
           <button class:on={s.backend === 'ollama'} onclick={() => (s.backend = 'ollama')}>Ollama</button>
+          <button class:on={s.backend === 'basalt'} onclick={() => (s.backend = 'basalt')}>Basalt</button>
         </div>
         <div class="grid2">
           <label>Keep models loaded for <input bind:value={s.keep_alive} placeholder="30m, 2h, -1 = forever" /></label>
           <label>VRAM to keep free (MiB) <input type="number" min="0" step="128" bind:value={s.vram_headroom_mib} /></label>
         </div>
-        {#if s.backend !== 'ollama'}
+        {#if s.backend === 'llamacpp'}
           <div class="sub"><RuntimeSettings {s} onremoved={externallySaved} /></div>
           <div class="grid2 sub">
             <label>Download models to <input class="mono" bind:value={s.models_dir} placeholder={app.backend?.models_dir ?? ''} /></label>
@@ -108,11 +110,13 @@
             <label class="chk"><input type="checkbox" bind:checked={s.spec_ngram} /> n-gram speculative decoding by default (lossless)</label>
             <label class="chk"><input type="checkbox" bind:checked={s.use_ollama_store} /> Also use models from Ollama's store (in place, no copy)</label>
           </div>
-        {:else}
+        {:else if s.backend === 'ollama'}
           <div class="grid2">
             <label>Ollama server <input bind:value={s.ollama_host} /></label>
             <div class="faint small">Ollama {app.ollamaVersion || app.backend?.ollama || '(not reachable)'}</div>
           </div>
+        {:else}
+          <BasaltSettings {s} />
         {/if}
         <div class="faint small">The headroom covers the desktop and is llama.cpp's fit margin.</div>
       </div>
